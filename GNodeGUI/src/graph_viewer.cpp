@@ -2,6 +2,7 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 
@@ -17,6 +18,7 @@
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
+#include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_comment.hpp"
 #include "gnodegui/graphics_group.hpp"
@@ -155,6 +157,38 @@ GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent
                 });
 
   this->setBackgroundBrush(QBrush(GN_STYLE->viewer.color_bg));
+
+  // wheel zoom glides in log-scale so its speed looks even at any zoom
+  this->zoom_glide.setEasingCurve(QEasingCurve::OutCubic);
+  this->connect(&this->zoom_glide,
+                &QVariantAnimation::valueChanged,
+                this,
+                [this](const QVariant &value)
+                { this->zoom_step(std::exp(value.toReal())); });
+  this->connect(&this->zoom_glide,
+                &QVariantAnimation::finished,
+                this,
+                [this]() { this->zoom_goal = 0.; });
+
+  // zoom to content glides scale (in log-scale) and center together
+  this->fit_glide.setEasingCurve(QEasingCurve::OutCubic);
+  this->connect(&this->fit_glide,
+                &QVariantAnimation::valueChanged,
+                this,
+                [this](const QVariant &value)
+                {
+                  const qreal t = value.toReal();
+                  const qreal target = std::exp(
+                      this->fit_start_log_scale +
+                      (this->fit_end_log_scale - this->fit_start_log_scale) * t);
+                  const QPointF center = this->fit_start_center +
+                                         (this->fit_end_center - this->fit_start_center) *
+                                             t;
+                  const qreal current = this->transform().m11();
+                  if (current > 0. && target > 0.)
+                    this->scale(target / current, target / current);
+                  this->centerOn(center);
+                });
 
   if (GN_STYLE->viewer.add_toolbar)
     this->add_toolbar(GN_STYLE->viewer.toolbar_window_pos);
@@ -1213,6 +1247,9 @@ void GraphViewer::mouseMoveEvent(QMouseEvent *event)
 
 void GraphViewer::mousePressEvent(QMouseEvent *event)
 {
+  // a click or a pan takes over from a glide still under way
+  this->stop_view_animations();
+
   if (this->is_persistent_connection_active)
   {
     if (event->button() == Qt::RightButton)
@@ -1643,28 +1680,65 @@ void GraphViewer::unpin_nodes()
       p_node->set_is_node_pinned(false);
 }
 
+void GraphViewer::stop_view_animations()
+{
+  this->zoom_glide.stop();
+  this->zoom_goal = 0.;
+  this->fit_glide.stop();
+}
+
 void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
+  const int delta_y = event->angleDelta().y();
+  if (delta_y == 0)
+    return;
+
+  this->fit_glide.stop();
+
+  // 1.2x per wheel notch (120), proportionally less for the small steps of a
+  // touchpad; turns that come in during a glide add up on its goal
+  const qreal factor = std::pow(1.2, qreal(delta_y) / 120.);
+  const qreal current = this->transform().m11();
+  const qreal from = this->zoom_goal > 0. ? this->zoom_goal : current;
+
   // a view already outside the range (e.g. after fitting a tiny graph) may
   // only move back towards it
-  const qreal current = this->transform().m11();
-  qreal       target;
-  if (event->angleDelta().y() > 0)
-    target = std::min(current * 1.2, std::max<qreal>(GN_STYLE->viewer.zoom_max, current));
-  else
-    target = std::max(current / 1.2, std::min(this->min_zoom(), current));
+  const qreal hi = std::max<qreal>(GN_STYLE->viewer.zoom_max, current);
+  const qreal lo = std::min(this->min_zoom(), current);
+  const qreal target = std::clamp(from * factor, lo, hi);
 
   if (target == current)
     return;
 
-  QPointF mouse_scene_pos = this->mapToScene(event->position().toPoint());
-  this->scale(target / current, target / current);
+  this->zoom_anchor = event->position().toPoint();
+  this->zoom_glide.stop();
 
-  // adjust the view to maintain the zoom centered on the mouse position
-  QPointF new_mouse_scene_pos = this->mapToScene(event->position().toPoint());
-  QPointF delta = new_mouse_scene_pos - mouse_scene_pos;
+  if (!Fade::is_enabled() || GN_STYLE->motion.zoom_glide_ms <= 0)
+  {
+    this->zoom_goal = 0.;
+    this->zoom_step(target);
+    return;
+  }
+
+  this->zoom_goal = target;
+  this->zoom_glide.setStartValue(std::log(current));
+  this->zoom_glide.setEndValue(std::log(target));
+  this->zoom_glide.setDuration(GN_STYLE->motion.zoom_glide_ms);
+  this->zoom_glide.start();
+}
+
+void GraphViewer::zoom_step(qreal new_scale)
+{
+  const qreal current = this->transform().m11();
+  if (new_scale <= 0. || current <= 0.)
+    return;
+
+  // scale, then bring the scene point that was under the anchor back to it
+  const QPointF before = this->mapToScene(this->zoom_anchor);
+  this->scale(new_scale / current, new_scale / current);
+  const QPointF delta = this->mapToScene(this->zoom_anchor) - before;
   this->translate(delta.x(), delta.y());
 }
 
@@ -1682,6 +1756,9 @@ qreal GraphViewer::min_zoom() const
 
 void GraphViewer::zoom_to_content()
 {
+  // a wheel glide still under way would pull the view away from the fit
+  this->stop_view_animations();
+
   QRectF bbox = this->get_bounding_box();
 
   // add a margin
@@ -1689,12 +1766,37 @@ void GraphViewer::zoom_to_content()
   float margin_y = 0.3f * bbox.height();
   bbox.adjust(-margin_x, -margin_y, margin_x, margin_y);
 
-  this->fitInView(bbox, Qt::KeepAspectRatio);
+  const QSizeF view = this->viewport()->size();
 
-  // a graph of one or two nodes would otherwise fill the view
-  const qreal scale = this->transform().m11();
-  if (scale > GN_STYLE->viewer.zoom_max)
-    this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
+  if (!Fade::is_enabled() || GN_STYLE->motion.fit_glide_ms <= 0 || !this->isVisible() ||
+      bbox.isEmpty() || view.width() <= 1. || view.height() <= 1.)
+  {
+    this->fitInView(bbox, Qt::KeepAspectRatio);
+
+    // a graph of one or two nodes would otherwise fill the view
+    const qreal scale = this->transform().m11();
+    if (scale > GN_STYLE->viewer.zoom_max)
+      this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
+    return;
+  }
+
+  // the same end as fitInView (which keeps a 2 px margin), capped at zoom_max
+  const qreal current = this->transform().m11();
+  const qreal fit = std::min((view.width() - 4.) / bbox.width(),
+                             (view.height() - 4.) / bbox.height());
+  const qreal target = std::min<qreal>(GN_STYLE->viewer.zoom_max, fit);
+
+  if (current <= 0. || target <= 0.)
+    return;
+
+  this->fit_start_log_scale = std::log(current);
+  this->fit_end_log_scale = std::log(target);
+  this->fit_start_center = this->mapToScene(this->viewport()->rect().center());
+  this->fit_end_center = bbox.center();
+  this->fit_glide.setStartValue(0.);
+  this->fit_glide.setEndValue(1.);
+  this->fit_glide.setDuration(GN_STYLE->motion.fit_glide_ms);
+  this->fit_glide.start();
 }
 
 void GraphViewer::update_style()

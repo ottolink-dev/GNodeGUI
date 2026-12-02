@@ -1,7 +1,11 @@
 /* Copyright (c) 2024 Otto Link. Distributed under the terms of the GNU General
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
+#include <algorithm>
+#include <utility>
+
 #include <QGraphicsScene>
+#include <QGraphicsView>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -40,17 +44,44 @@ GraphicsLink::~GraphicsLink()
 
 QRectF GraphicsLink::boundingRect() const
 {
-  QRectF bbox = this->path().boundingRect();
-  bbox.adjust(-GN_STYLE->link.port_tip_radius,
-              -GN_STYLE->link.port_tip_radius,
-              GN_STYLE->link.port_tip_radius,
-              GN_STYLE->link.port_tip_radius);
-  return bbox;
+  // room for the tips and for the widest stroke with its soft underlay
+  const qreal m = std::max<qreal>(GN_STYLE->link.port_tip_radius,
+                                  0.5 * (std::max(GN_STYLE->link.pen_width_selected,
+                                                  GN_STYLE->link.pen_width_hovered) +
+                                         GN_STYLE->link.underlay_width) +
+                                      1.);
+  return this->path().boundingRect().adjusted(-m, -m, m, m);
+}
+
+QVariant GraphicsLink::itemChange(GraphicsItemChange change, const QVariant &value)
+{
+  if (change == QGraphicsItem::ItemSelectedHasChanged)
+  {
+    if (value.toBool())
+      this->select_t.to(1., GN_STYLE->motion.link_select_in_ms);
+    else
+      this->select_t.to(0., GN_STYLE->motion.link_select_out_ms);
+  }
+
+  // a link drawn into a graph someone is looking at fades in, like nodes
+  if (change == QGraphicsItem::ItemSceneHasChanged && this->scene() &&
+      !std::exchange(this->has_appeared, true))
+  {
+    const auto views = this->scene()->views();
+    if (!views.isEmpty() && views.first() && views.first()->isVisible())
+    {
+      this->appear_t.set(0.);
+      this->appear_t.to(1., GN_STYLE->motion.link_appear_ms);
+    }
+  }
+
+  return QGraphicsPathItem::itemChange(change, value);
 }
 
 void GraphicsLink::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
 {
   this->is_link_hovered = true;
+  this->hover_t.to(1., GN_STYLE->motion.link_hover_in_ms);
   this->setCursor(Qt::PointingHandCursor);
   this->update();
 
@@ -60,6 +91,7 @@ void GraphicsLink::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
 void GraphicsLink::hoverLeaveEvent(QGraphicsSceneHoverEvent *event)
 {
   this->is_link_hovered = false;
+  this->hover_t.to(0., GN_STYLE->motion.link_hover_out_ms);
   this->setCursor(Qt::ArrowCursor);
   this->update();
 
@@ -96,16 +128,35 @@ void GraphicsLink::paint(QPainter                       *painter,
 
   painter->save();
 
-  QColor pcolor = this->isSelected() ? GN_STYLE->link.color_selected : this->color;
-  float  pwidth = this->is_link_hovered
-                      ? GN_STYLE->link.pen_width_hovered
-                      : (this->isSelected() ? GN_STYLE->link.pen_width_selected
-                                            : GN_STYLE->link.pen_width);
+  // color and width travel between their resting, selected and hovered values
+  // (hovered wins over selected, as before)
+  const qreal hover = this->hover_t.value();
+  const qreal chosen = this->select_t.value();
+
+  const QColor pcolor = blend(this->color, GN_STYLE->link.color_selected, chosen);
+  qreal        pwidth = GN_STYLE->link.pen_width +
+                 (GN_STYLE->link.pen_width_selected - GN_STYLE->link.pen_width) * chosen;
+  pwidth += (GN_STYLE->link.pen_width_hovered - pwidth) * hover;
+
+  // a soft wider stroke under a link that is pointed at or selected, so it
+  // stands out of a bundle without changing color
+  const qreal lit = std::max(hover, chosen);
+  if (lit > 0. && GN_STYLE->link.underlay_alpha > 0.f && this->pen_style == Qt::SolidLine)
+  {
+    QColor under = pcolor;
+    under.setAlphaF(under.alphaF() * GN_STYLE->link.underlay_alpha * lit);
+    QPen soft(under, pwidth + GN_STYLE->link.underlay_width);
+    soft.setCapStyle(Qt::RoundCap);
+    painter->setPen(soft);
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(this->path());
+  }
 
   // link
   QPen pen(pcolor);
-  pen.setWidth(pwidth);
+  pen.setWidthF(pwidth); // widths are fractional: 1.5 is not 1
   pen.setStyle(this->pen_style);
+  pen.setCapStyle(Qt::RoundCap);
   painter->setPen(pen);
   painter->setBrush(Qt::NoBrush);
 
