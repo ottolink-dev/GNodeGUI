@@ -1,3 +1,4 @@
+#include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_group.hpp"
 #include "gnodegui/style.hpp"
@@ -119,12 +120,17 @@ private Q_SLOTS:
   {
     TestViewer viewer;
 
+    // the wheel glides to its goal; without motion it lands at once
+    gngui::Fade::set_enabled(false);
+
     viewer.wheel(120, 40);
     QVERIFY(viewer.transform().m11() <= GN_STYLE->viewer.zoom_max + 1e-6);
 
     // three nodes fit well before zoom_min, which is then the limit
     viewer.wheel(-120, 80);
     QVERIFY(viewer.transform().m11() >= GN_STYLE->viewer.zoom_min - 1e-6);
+
+    gngui::Fade::set_enabled(true);
   }
 
   void port_click_does_not_select_node()

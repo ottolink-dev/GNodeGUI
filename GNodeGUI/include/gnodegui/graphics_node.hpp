@@ -14,6 +14,7 @@
 
 #include "nlohmann/json.hpp"
 
+#include "gnodegui/fade.hpp"
 #include "gnodegui/graphics_link.hpp"
 #include "gnodegui/graphics_node_geometry.hpp"
 #include "gnodegui/logger.hpp"
@@ -158,6 +159,21 @@ private:
   int                          port_index_from;
   std::string                  data_type_connecting = "";
   QGraphicsProxyWidget        *proxy_widget = nullptr; // owned by this
+
+  // --- Motion: each is 0 at rest and 1 fully in the state it names, the
+  // painter blends between the two looks (durations in Style::Motion)
+
+  qreal port_heat(int port_index) const;
+  void  on_appear_tick();
+
+  Fade hover_t{[this]() { this->update(); }};   // pointer over the node
+  Fade select_t{[this]() { this->update(); }};  // selected
+  Fade compute_t{[this]() { this->update(); }}; // computing
+  Fade pin_t{[this]() { this->update(); }};     // pinned
+  Fade port_t{[this]() { this->update(); }};    // the port under the pointer
+  Fade appear_t{[this]() { this->on_appear_tick(); }, 1.};
+  int  hot_port = -1;        // the port port_t belongs to
+  bool has_appeared = false; // the arrival fade runs once
 };
 
 // --- helper
