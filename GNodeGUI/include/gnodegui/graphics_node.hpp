@@ -171,6 +171,7 @@ private:
   Fade compute_t{[this]() { this->update(); }}; // computing
   Fade pin_t{[this]() { this->update(); }};     // pinned
   Fade port_t{[this]() { this->update(); }};    // the port under the pointer
+  Fade drag_t{[this]() { this->update(); }};    // dragged, lifts the shadow
   Fade appear_t{[this]() { this->on_appear_tick(); }, 1.};
   int  hot_port = -1;        // the port port_t belongs to
   bool has_appeared = false; // the arrival fade runs once
