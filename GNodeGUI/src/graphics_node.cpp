@@ -852,9 +852,15 @@ void GraphicsNode::paint(QPainter                       *painter,
     painter->drawRoundedRect(body.adjusted(-w, -w, w, w), radius + w, radius + w);
   }
 
-  // --- Header: a wash of the category color with a solid line of it along
-  // the top, so the category reads without a slab of color on every node.
-  // The wash deepens while the node computes.
+  // --- Caption
+
+  // the caption takes the selection color along with the ring
+  const QColor caption_color = blend(style.color_caption, style.color_selected, chosen);
+
+  painter->setPen(caption_color);
+  painter->drawText(this->geometry.caption_pos, this->get_caption().c_str());
+
+  // --- Header
 
   std::string main_category = this->get_main_category();
   QColor      header_color = style.color_bg_light;
@@ -862,6 +868,7 @@ void GraphicsNode::paint(QPainter                       *painter,
   if (style.color_category.contains(main_category))
     header_color = style.color_category.at(main_category);
 
+  painter->setPen(Qt::NoPen);
   QPainterPath path;
   QRectF       rect = this->geometry.header_rect;
 
@@ -873,47 +880,32 @@ void GraphicsNode::paint(QPainter                       *painter,
   path.lineTo(rect.right(), rect.bottom());
   path.closeSubpath();
 
-  const qreal wash_alpha = style.header_alpha +
-                           (style.header_alpha_hovered - style.header_alpha) * hover +
-                           (style.header_alpha_computing - style.header_alpha) * busy;
-
-  QColor wash = header_color;
-  wash.setAlphaF(std::clamp(wash.alphaF() * wash_alpha, 0., 1.));
-
-  painter->setPen(Qt::NoPen);
-  painter->setBrush(wash);
-  painter->drawPath(path);
-
-  if (style.header_line_width > 0.f)
+  // solid at rest, hatched while computing; the two cross-fade
+  if (busy < 1.)
   {
-    // intersected rather than clipped, so the rounded corners stay smooth
-    QPainterPath line;
-    line.addRect(QRectF(rect.left(), rect.top(), rect.width(), style.header_line_width));
-    painter->setBrush(header_color);
-    painter->drawPath(path.intersected(line));
+    QColor solid = header_color;
+    solid.setAlphaF(solid.alphaF() * (1. - busy));
+    painter->setBrush(solid);
+    painter->drawPath(path);
   }
 
-  // --- Caption, led by the node's glyph when the application draws them
+  if (busy > 0.)
+  {
+    QColor hatch = header_color;
+    hatch.setAlphaF(hatch.alphaF() * busy);
+    painter->setBrush(QBrush(hatch, Qt::BDiagPattern));
+    painter->drawPath(path);
+  }
 
+  // --- Icon ahead of the caption, when the application draws them
+
+  if (GN_STYLE->icon_painter && !this->geometry.caption_icon_rect.isEmpty())
   {
     painter->save();
-
-    QFont caption_font = painter->font();
-    caption_font.setWeight(style.caption_weight);
-    painter->setFont(caption_font);
-
-    const QColor caption_ink = blend(style.color_caption,
-                                     style.color_port_hovered,
-                                     style.caption_highlight * std::max(hover, chosen));
-    painter->setPen(caption_ink);
-    painter->drawText(this->geometry.caption_pos, this->get_caption().c_str());
-
-    if (GN_STYLE->icon_painter && !this->geometry.caption_icon_rect.isEmpty())
-      GN_STYLE->icon_painter(painter,
-                             this->geometry.caption_icon_rect,
-                             blend(caption_ink, header_color, style.icon_tint),
-                             this->get_caption());
-
+    GN_STYLE->icon_painter(painter,
+                           this->geometry.caption_icon_rect,
+                           blend(caption_color, header_color, style.icon_tint),
+                           this->get_caption());
     painter->restore();
   }
 
