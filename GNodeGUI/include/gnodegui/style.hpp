@@ -16,7 +16,6 @@
 #include <string>
 
 #include <QColor>
-#include <QFont>
 #include <QPoint>
 #include <QRectF>
 
@@ -34,11 +33,11 @@ public:
 
   static std::shared_ptr<Style> &get_style();
 
-  // Draws the glyph of a node into a box, in one color. It gets the node's
-  // caption; return false when there is no glyph for it. While it is set,
-  // every header keeps the box, so captions line up. The library has no
-  // artwork of its own: without this, nodes go without glyphs and the header
-  // leaves no room for one. Only used with node.caption_inside_header.
+  // Draws the glyph of a node into a box ahead of its caption, in one color.
+  // It gets the node's caption; return false when there is no glyph for it.
+  // While it is set, every caption keeps the box, so captions line up. The
+  // library has no artwork of its own: without this, nodes go without glyphs
+  // and the caption leaves no room for one.
   std::function<bool(QPainter          *painter,
                      const QRectF      &rect,
                      const QColor      &color,
@@ -112,25 +111,10 @@ public:
     std::map<std::string, QColor> color_port_data = {};
     std::map<std::string, QColor> color_category = {};
 
-    // Caption: inside the header band, in a heavier cut; a long caption
-    // widens the node. false puts it back above the node.
-    bool          caption_inside_header = true;
-    QFont::Weight caption_weight = QFont::DemiBold;
-    float         caption_indent = 4.f;      // past padding, from the body's left edge
-    float         caption_highlight = 0.55f; // ink leans to color_port_hovered when
-                                             // hovered or selected
-
     // Icon box ahead of the caption (only with Style::icon_painter set)
     float icon_size = 1.7f;  // in cap heights of the caption font
     float icon_gap = 0.45f;  // between icon and caption, in icon sizes
     float icon_tint = 0.35f; // ink leans to the category color
-
-    // Header: a wash of the category color with a solid line along the top.
-    // header_alpha 1 and header_line_width 0 give a solid header.
-    float header_alpha = 0.16f;
-    float header_alpha_hovered = 0.21f;
-    float header_alpha_computing = 0.5f; // the wash deepens while computing
-    float header_line_width = 2.5f;
 
     // Shadow: stacked rounded rects under the body, lifted when hovered or
     // selected and more while dragged. shadow_layers 0: no shadow.

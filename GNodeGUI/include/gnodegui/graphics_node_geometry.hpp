@@ -55,8 +55,6 @@ private:
   float node_width;
   float comment_height;
   float footer_height = 0.f;
-  float body_top = 0.f;
-  float widget_width = 0.f;
 
   float ports_end_y;
 };
