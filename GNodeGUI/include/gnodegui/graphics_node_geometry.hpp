@@ -24,6 +24,7 @@ public:
 
   QSizeF  caption_size;
   QPointF caption_pos;
+  QRectF  caption_icon_rect; // empty without Style::icon_painter
   QPointF widget_pos;
   QRectF  body_rect;
   QRectF  header_rect;

@@ -1,6 +1,8 @@
 /* Copyright (c) 2024 Otto Link. Distributed under the terms of the GNU General
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
+#include <cmath>
+
 #include <QFontMetrics>
 
 #include "gnodegui/graphics_node_geometry.hpp"
@@ -71,6 +73,21 @@ void GraphicsNodeGeometry::compute_caption(const QFontMetrics &fm)
   this->caption_size = fm.size(Qt::TextSingleLine,
                                this->p_node_proxy->get_caption().c_str());
   this->caption_pos = QPointF(this->margin + GN_STYLE->node.padding, this->line_height);
+
+  // the node's glyph, when the application draws them, goes ahead of the
+  // caption, centered on its text line
+  if (GN_STYLE->icon_painter)
+  {
+    const float icon = std::round(GN_STYLE->node.icon_size * fm.capHeight());
+    const float icon_gap = std::round(GN_STYLE->node.icon_gap * icon);
+    const float center_y = this->caption_pos.y() - 0.5f * (fm.ascent() - fm.descent());
+
+    this->caption_icon_rect = QRectF(this->caption_pos.x(),
+                                     center_y - 0.5f * icon,
+                                     icon,
+                                     icon);
+    this->caption_pos.rx() += icon + icon_gap;
+  }
 }
 
 void GraphicsNodeGeometry::compute_comment_height(const QFontMetrics &fm,
@@ -98,6 +115,8 @@ void GraphicsNodeGeometry::compute_comment_height(const QFontMetrics &fm,
 void GraphicsNodeGeometry::compute_full_dimensions(const QSizeF &widget_size)
 {
   float min_width_caption = this->caption_size.width() + 2.f * GN_STYLE->node.padding;
+  if (!this->caption_icon_rect.isEmpty())
+    min_width_caption += this->caption_pos.x() - this->caption_icon_rect.left();
   this->full_width = std::max(min_width_caption, this->node_width) + 2.f * this->margin;
 
   this->full_height = this->line_height * (0.5f + this->p_node_proxy->get_nports()) +
