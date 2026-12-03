@@ -6,17 +6,12 @@
 #include <fstream>
 #include <iostream>
 
-#include <QCoreApplication>
-#include <QGuiApplication>
+#include <QCursor>
 #include <QKeyEvent>
-#include <QLineEdit>
-#include <QMenu>
 #include <QMimeData>
-#include <QScreen>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
-#include <QWidgetAction>
 
 #include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
@@ -24,6 +19,7 @@
 #include "gnodegui/graphics_group.hpp"
 #include "gnodegui/icon_button.hpp"
 #include "gnodegui/logger.hpp"
+#include "gnodegui/node_picker_popup.hpp"
 #include "gnodegui/style.hpp"
 #include "gnodegui/utils.hpp"
 
@@ -55,70 +51,6 @@ LinkEndpoints endpoints(GraphicsLink *link)
           link->get_node_in()->get_id(),
           link->get_node_in()->get_port_id(link->get_port_in_index())};
 }
-
-class MenuKeyForwarder : public QObject
-{
-public:
-  MenuKeyForwarder(QMenu                                *root_menu,
-                   QWidgetAction                        *text_box_action,
-                   QLineEdit                            *text_box,
-                   const std::map<std::string, QMenu *> &submenus)
-      : QObject(root_menu), root_menu(root_menu), text_box_action(text_box_action),
-        text_box(text_box), submenus(submenus)
-  {
-  }
-
-protected:
-  bool eventFilter(QObject *obj, QEvent *event) override
-  {
-    if (event->type() != QEvent::KeyPress)
-      return QObject::eventFilter(obj, event);
-
-    auto *key_event = static_cast<QKeyEvent *>(event);
-
-    if (key_event->modifiers() &
-        (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
-      return QObject::eventFilter(obj, event);
-
-    switch (key_event->key())
-    {
-    case Qt::Key_Up:
-    case Qt::Key_Down:
-    case Qt::Key_Left:
-    case Qt::Key_Right:
-    case Qt::Key_Return:
-    case Qt::Key_Enter:
-    case Qt::Key_Escape:
-    case Qt::Key_Tab:
-    case Qt::Key_Backtab:
-      return QObject::eventFilter(obj, event);
-    default:
-      break;
-    }
-
-    const bool is_backspace = (key_event->key() == Qt::Key_Backspace);
-    const bool is_printable = (!key_event->text().isEmpty() &&
-                               key_event->text().at(0).isPrint());
-
-    if (!is_backspace && !is_printable)
-      return QObject::eventFilter(obj, event);
-
-    for (auto &[_, submenu] : this->submenus)
-      if (submenu->isVisible())
-        submenu->hide();
-
-    this->root_menu->setActiveAction(this->text_box_action);
-    this->text_box->setFocus();
-    QCoreApplication::sendEvent(this->text_box, key_event);
-    return true;
-  }
-
-private:
-  QMenu                                *root_menu;
-  QWidgetAction                        *text_box_action;
-  QLineEdit                            *text_box;
-  const std::map<std::string, QMenu *> &submenus;
-};
 } // namespace
 
 GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent), id(id)
@@ -670,226 +602,14 @@ void GraphViewer::dropEvent(QDropEvent *event)
 
 bool GraphViewer::execute_new_node_context_menu()
 {
-  std::unique_ptr<QMenu> menu = std::make_unique<QMenu>(this);
-
   // backup mouse position
-  const QPoint  popup_pos = QCursor::pos();
   const QPointF mouse_scene_pos = this->get_mouse_scene_pos();
 
-  // add filterbox to the context menu
-  QLineEdit *text_box = new QLineEdit(menu.get());
-  text_box->setPlaceholderText(QStringLiteral("Filter or [SPACE]"));
-  text_box->setClearButtonEnabled(true);
+  NodePickerPopup picker(this->node_inventory, QCursor::pos(), this);
 
-  QWidgetAction *text_box_action = new QWidgetAction(menu.get());
-  text_box_action->setDefaultWidget(text_box);
-
-  menu->addAction(text_box_action);
-
-  // sort node types by category (not by types for the treeview)
-  std::vector<std::pair<std::string, std::string>> pairs;
-  pairs.reserve(this->node_inventory.size());
-  for (const auto &entry : this->node_inventory)
-    pairs.push_back(entry);
-
-  std::sort(pairs.begin(),
-            pairs.end(),
-            [](const std::pair<std::string, std::string> &a,
-               const std::pair<std::string, std::string> &b)
-            {
-              if (a.second == b.second)
-                return a.first < b.first;
-              return a.second < b.second;
-            });
-
-  // to keep track of created submenus
-  std::map<std::string, QMenu *> category_map;
-  std::vector<QAction *>         top_level_category_actions;
-
-  for (const auto &p : pairs)
+  if (picker.exec() == QDialog::Accepted && !picker.get_chosen_node().empty())
   {
-    const std::string              &action_name = p.first;
-    const std::vector<std::string> &action_categories = split_string(p.second, '/');
-
-    QMenu *parent_menu = menu.get();
-
-    // traverse the category hierarchy
-    for (const std::string &category : action_categories)
-    {
-      // create submenu if it does not exist or add
-      if (!category_map.contains(category))
-      {
-        QMenu *submenu = parent_menu->addMenu(category.c_str());
-        category_map[category] = submenu;
-
-        if (parent_menu == menu.get())
-          top_level_category_actions.push_back(submenu->menuAction());
-      }
-
-      // and set the submenu as the "current" menu
-      parent_menu = category_map.at(category);
-    }
-
-    // eventually add the action at the deepest category level
-    parent_menu->addAction(action_name.c_str());
-  }
-
-  // --- Setup filtering
-
-  QMenu                 *raw_menu = menu.get();
-  std::vector<QAction *> filter_actions;
-  QAction               *first_match_action = nullptr;
-
-  this->connect(
-      text_box,
-      &QLineEdit::textChanged,
-      [this,
-       raw_menu,
-       text_box,
-       popup_pos,
-       top_level_category_actions,
-       &filter_actions,
-       &first_match_action](const QString &text)
-      {
-        // remove previous filter results
-        for (QAction *action : filter_actions)
-        {
-          raw_menu->removeAction(action);
-          delete action;
-        }
-        filter_actions.clear();
-        first_match_action = nullptr;
-
-        if (text.isEmpty())
-        {
-          // restore original category submenus
-          for (QAction *action : top_level_category_actions)
-            action->setVisible(true);
-        }
-        else
-        {
-          // hide category submenus while filtering
-          for (QAction *action : top_level_category_actions)
-            action->setVisible(false);
-
-          const QString query = text.trimmed();
-          const bool    match_all = (text == QStringLiteral(" "));
-
-          std::vector<std::string> prefix_matches;
-          std::vector<std::string> substring_matches;
-
-          for (const auto &[key, _] : this->node_inventory)
-          {
-            const QString key_qstr = QString::fromStdString(key);
-
-            if (match_all)
-            {
-              prefix_matches.push_back(key);
-            }
-            else if (!query.isEmpty() && key_qstr.startsWith(query, Qt::CaseInsensitive))
-            {
-              prefix_matches.push_back(key);
-            }
-            else if (!query.isEmpty() && key_qstr.contains(query, Qt::CaseInsensitive))
-            {
-              substring_matches.push_back(key);
-            }
-          }
-
-          std::vector<std::string> matches;
-          matches.reserve(prefix_matches.size() + substring_matches.size());
-          matches.insert(matches.end(), prefix_matches.begin(), prefix_matches.end());
-          matches.insert(matches.end(),
-                         substring_matches.begin(),
-                         substring_matches.end());
-
-          const size_t max_entries = GN_STYLE->viewer.max_filtered_nodes;
-          const size_t shown_count = std::min(matches.size(), max_entries);
-
-          for (size_t k = 0; k < shown_count; ++k)
-          {
-            QAction *action = raw_menu->addAction(QString::fromStdString(matches[k]));
-            filter_actions.push_back(action);
-
-            if (k == 0)
-              first_match_action = action;
-          }
-
-          if (matches.size() > max_entries)
-          {
-            const size_t remaining = matches.size() - max_entries;
-            QAction     *more_action = raw_menu->addAction(
-                QStringLiteral("…and %1 more").arg(remaining));
-            more_action->setEnabled(false);
-            filter_actions.push_back(more_action);
-          }
-          else if (matches.empty())
-          {
-            QAction *empty_action = raw_menu->addAction(
-                QStringLiteral("No matching nodes"));
-            empty_action->setEnabled(false);
-            filter_actions.push_back(empty_action);
-          }
-        }
-
-        // resize and re-anchor popup to original invocation position
-        raw_menu->adjustSize();
-
-        QPoint target_pos = popup_pos;
-        if (QScreen *screen = QGuiApplication::screenAt(popup_pos))
-        {
-          const QRect avail = screen->availableGeometry();
-          const QSize sz = raw_menu->sizeHint();
-
-          if (target_pos.x() + sz.width() > avail.right())
-            target_pos.setX(std::max(avail.left(), avail.right() - sz.width()));
-
-          if (target_pos.y() + sz.height() > avail.bottom())
-            target_pos.setY(std::max(avail.top(), avail.bottom() - sz.height()));
-        }
-
-        raw_menu->move(target_pos);
-        text_box->setFocus();
-      });
-
-  // --- Forward printable keys from menus/submenus back to the filter box
-
-  auto *key_forwarder = new MenuKeyForwarder(raw_menu,
-                                             text_box_action,
-                                             text_box,
-                                             category_map);
-  raw_menu->installEventFilter(key_forwarder);
-  for (auto &[_, submenu] : category_map)
-    submenu->installEventFilter(key_forwarder);
-
-  // --- Return key creates the first matching node
-
-  QAction *return_selected_action = nullptr;
-
-  this->connect(text_box,
-                &QLineEdit::returnPressed,
-                [raw_menu, &first_match_action, &return_selected_action]()
-                {
-                  if (first_match_action && first_match_action->isEnabled())
-                  {
-                    return_selected_action = first_match_action;
-                    raw_menu->setActiveAction(first_match_action);
-                    raw_menu->close();
-                  }
-                });
-
-  // make sure the text box gets focus so the user doesn't have to click on it
-  text_box->setFocus();
-
-  QAction *selected_action = menu->exec(popup_pos);
-
-  if (!selected_action && return_selected_action)
-    selected_action = return_selected_action;
-
-  if (selected_action && selected_action != text_box_action &&
-      selected_action->isEnabled())
-  {
-    Q_EMIT this->new_node_request(selected_action->text().toStdString(), mouse_scene_pos);
+    Q_EMIT this->new_node_request(picker.get_chosen_node(), mouse_scene_pos);
     return true;
   }
 
