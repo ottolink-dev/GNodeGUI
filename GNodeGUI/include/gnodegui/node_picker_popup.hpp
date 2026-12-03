@@ -36,13 +36,11 @@ namespace gngui
 /**
  * @brief Color of the dot (and glyph tint) of a node or category in the picker.
  *
- * The category's Style::Node::color_category, opaque, leaning towards @p ink
- * when it is too dark to read on a dark surface; @p fallback when the category
- * has no color.
+ * The category's Style::Node::color_category, opaque, leaning towards
+ * Style::Picker::dot_lift_color when it is too dark to read on a dark surface;
+ * @p fallback when the category has no color.
  */
-QColor category_dot_color(const std::string &top_category,
-                          const QColor      &fallback,
-                          const QColor      &ink);
+QColor category_dot_color(const std::string &top_category, const QColor &fallback);
 
 /**
  * @class NodePickerPopup
