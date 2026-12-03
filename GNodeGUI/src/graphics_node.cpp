@@ -440,6 +440,7 @@ void GraphicsNode::mousePressEvent(QGraphicsSceneMouseEvent *event)
     else
     {
       this->is_node_dragged = true;
+      this->drag_t.to(1., GN_STYLE->motion.node_drag_in_ms, QEasingCurve::OutCubic);
     }
   }
 
@@ -461,6 +462,7 @@ void GraphicsNode::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
     if (this->is_node_dragged)
     {
       this->is_node_dragged = false;
+      this->drag_t.to(0., GN_STYLE->motion.node_drag_out_ms, QEasingCurve::OutCubic);
     }
     else if (this->has_connection_started)
     {
@@ -748,13 +750,30 @@ void GraphicsNode::set_status_icons(const std::vector<StatusIcon> &icons)
 
 QRectF GraphicsNode::boundingRect() const
 {
-  // the pinned outline is drawn up to 2 pen widths past the body, which
-  // reaches past the node rect at the bottom; the selection ring starts a
-  // little further out and a hovered port grows
-  const qreal m = 2. * GN_STYLE->node.pen_width_selected + 1. +
-                  std::max(GN_STYLE->motion.node_select_travel,
-                           GN_STYLE->motion.port_hover_growth *
-                               GN_STYLE->node.port_radius);
+  // what is drawn past the body: the selection ring and its aura, which start
+  // a little further out, the pinned halo, the shadow at its most lifted and a
+  // hovered port. The body reaches the node rect at the bottom.
+  const Style::Node &style = GN_STYLE->node;
+  const qreal        travel = GN_STYLE->motion.node_select_travel;
+
+  const qreal ring = 0.5 * style.pen_width_selected + travel;
+  const qreal aura = style.select_aura_offset + travel + 0.5 * style.select_aura_width;
+  const qreal halo = style.pin_halo_offset + GN_STYLE->motion.node_pin_travel +
+                     0.5 * style.pin_halo_width;
+  const qreal port = GN_STYLE->motion.port_hover_growth * style.port_radius;
+
+  qreal shadow = 0.;
+  if (style.shadow_layers > 0)
+  {
+    const int   n = style.shadow_layers;
+    const qreal lift = 1. + style.shadow_drag_lift;
+    shadow = n * (style.shadow_spread +
+                  (style.shadow_spread_lifted - style.shadow_spread) * lift) +
+             style.shadow_offset + style.shadow_offset_step * (n - 1) +
+             style.shadow_offset_lifted * lift;
+  }
+
+  const qreal m = 1. + std::max({ring, aura, halo, port, shadow});
   return QGraphicsRectItem::boundingRect().adjusted(-m, -m, m, m);
 }
 
@@ -772,61 +791,79 @@ void GraphicsNode::paint(QPainter                       *painter,
 
   painter->save();
 
-  const qreal hover = this->hover_t.value();
-  const qreal chosen = this->select_t.value();
-  const qreal busy = this->compute_t.value();
-  const qreal pinned = this->pin_t.value();
+  const Style::Node &style = GN_STYLE->node;
+  const qreal        hover = this->hover_t.value();
+  const qreal        chosen = this->select_t.value();
+  const qreal        busy = this->compute_t.value();
+  const qreal        pinned = this->pin_t.value();
+  const qreal        dragged = this->drag_t.value();
+  const QRectF       body = this->geometry.body_rect;
+  const qreal        radius = style.rounding_radius;
+
+  // --- Shadow: a few stacked rounded rects rather than a blur. It lifts a
+  // little under the pointer or when selected, and more while dragged.
+
+  if (style.shadow_layers > 0 && lod > style.shadow_min_lod)
+  {
+    const int   n = style.shadow_layers;
+    const qreal lift = std::max(hover, chosen) + style.shadow_drag_lift * dragged;
+    const qreal alpha = style.shadow_alpha +
+                        (style.shadow_alpha_lifted - style.shadow_alpha) * lift;
+    const qreal spread = style.shadow_spread +
+                         (style.shadow_spread_lifted - style.shadow_spread) * lift;
+
+    painter->setPen(Qt::NoPen);
+
+    for (int i = n; i >= 1; i--) // outermost first
+    {
+      const qreal weight = n > 1 ? 1. - (1. - style.shadow_falloff) * (i - 1) / (n - 1)
+                                 : 1.;
+      const qreal grow = i * spread;
+      const qreal drop = style.shadow_offset + style.shadow_offset_step * (i - 1) +
+                         style.shadow_offset_lifted * lift;
+
+      QColor color = style.shadow_color;
+      color.setAlphaF(std::clamp(color.alphaF() * alpha * weight, 0., 1.));
+      painter->setBrush(color);
+      painter->drawRoundedRect(body.adjusted(-grow, -grow + drop, grow, grow + drop),
+                               radius + grow,
+                               radius + grow);
+    }
+  }
 
   // --- Background rectangle
 
-  painter->setBrush(QBrush(GN_STYLE->node.color_bg));
+  painter->setBrush(QBrush(style.color_bg));
   painter->setPen(Qt::NoPen);
-  painter->drawRoundedRect(this->geometry.body_rect,
-                           GN_STYLE->node.rounding_radius,
-                           GN_STYLE->node.rounding_radius);
+  painter->drawRoundedRect(body, radius, radius);
 
-  // --- Add outer border for pinned node
+  // --- Pinned: a thin halo off the body, easing into place
 
   if (pinned > 0.)
   {
+    QColor halo = style.color_pinned;
+    halo.setAlphaF(halo.alphaF() * style.pin_halo_alpha * pinned);
+
     painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(halo, style.pin_halo_width));
 
-    QColor pin_color = GN_STYLE->node.color_pinned;
-    pin_color.setAlphaF(pin_color.alphaF() * pinned);
-
-    QPen pen = QPen(pin_color, 2.f * GN_STYLE->node.pen_width_selected);
-    pen.setStyle(Qt::DashLine);
-    painter->setPen(pen);
-
-    float w = GN_STYLE->node.pen_width_selected;
-
-    painter->drawRoundedRect(this->geometry.body_rect.adjusted(-w, -w, w, w),
-                             GN_STYLE->node.rounding_radius,
-                             GN_STYLE->node.rounding_radius);
-
-    pen.setStyle(Qt::SolidLine);
-    painter->setPen(pen);
+    const qreal w = style.pin_halo_offset +
+                    GN_STYLE->motion.node_pin_travel * (1. - pinned);
+    painter->drawRoundedRect(body.adjusted(-w, -w, w, w), radius + w, radius + w);
   }
 
-  // --- Caption
-
-  // the caption takes the selection color along with the ring
-  painter->setPen(
-      blend(GN_STYLE->node.color_caption, GN_STYLE->node.color_selected, chosen));
-  painter->drawText(this->geometry.caption_pos, this->get_caption().c_str());
-
-  // --- Header
+  // --- Header: a wash of the category color with a solid line of it along
+  // the top, so the category reads without a slab of color on every node.
+  // The wash deepens while the node computes.
 
   std::string main_category = this->get_main_category();
-  QColor      header_color = GN_STYLE->node.color_bg_light;
+  QColor      header_color = style.color_bg_light;
 
-  if (GN_STYLE->node.color_category.contains(main_category))
-    header_color = GN_STYLE->node.color_category.at(main_category);
+  if (style.color_category.contains(main_category))
+    header_color = style.color_category.at(main_category);
 
-  painter->setPen(Qt::NoPen);
   QPainterPath path;
   QRectF       rect = this->geometry.header_rect;
-  float        radius = GN_STYLE->node.rounding_radius;
 
   path.moveTo(rect.left(), rect.bottom());
   path.lineTo(rect.left(), rect.top() + radius);
@@ -836,52 +873,86 @@ void GraphicsNode::paint(QPainter                       *painter,
   path.lineTo(rect.right(), rect.bottom());
   path.closeSubpath();
 
-  // solid at rest, hatched while computing; the two cross-fade
-  if (busy < 1.)
+  const qreal wash_alpha = style.header_alpha +
+                           (style.header_alpha_hovered - style.header_alpha) * hover +
+                           (style.header_alpha_computing - style.header_alpha) * busy;
+
+  QColor wash = header_color;
+  wash.setAlphaF(std::clamp(wash.alphaF() * wash_alpha, 0., 1.));
+
+  painter->setPen(Qt::NoPen);
+  painter->setBrush(wash);
+  painter->drawPath(path);
+
+  if (style.header_line_width > 0.f)
   {
-    QColor solid = header_color;
-    solid.setAlphaF(solid.alphaF() * (1. - busy));
-    painter->setBrush(solid);
-    painter->drawPath(path);
+    // intersected rather than clipped, so the rounded corners stay smooth
+    QPainterPath line;
+    line.addRect(QRectF(rect.left(), rect.top(), rect.width(), style.header_line_width));
+    painter->setBrush(header_color);
+    painter->drawPath(path.intersected(line));
   }
 
-  if (busy > 0.)
+  // --- Caption, led by the node's glyph when the application draws them
+
   {
-    QColor hatch = header_color;
-    hatch.setAlphaF(hatch.alphaF() * busy);
-    painter->setBrush(QBrush(hatch, Qt::BDiagPattern));
-    painter->drawPath(path);
+    painter->save();
+
+    QFont caption_font = painter->font();
+    caption_font.setWeight(style.caption_weight);
+    painter->setFont(caption_font);
+
+    const QColor caption_ink = blend(style.color_caption,
+                                     style.color_port_hovered,
+                                     style.caption_highlight * std::max(hover, chosen));
+    painter->setPen(caption_ink);
+    painter->drawText(this->geometry.caption_pos, this->get_caption().c_str());
+
+    if (GN_STYLE->icon_painter && !this->geometry.caption_icon_rect.isEmpty())
+      GN_STYLE->icon_painter(painter,
+                             this->geometry.caption_icon_rect,
+                             blend(caption_ink, header_color, style.icon_tint),
+                             this->get_caption());
+
+    painter->restore();
   }
 
   // --- Border
 
   // the border travels between its resting and hovered color and width
-  const QColor border_color = blend(GN_STYLE->node.color_border,
-                                    GN_STYLE->node.color_border_hovered,
+  const QColor border_color = blend(style.color_border,
+                                    style.color_border_hovered,
                                     hover);
-  const qreal  border_width = GN_STYLE->node.pen_width +
-                             (GN_STYLE->node.pen_width_hovered -
-                              GN_STYLE->node.pen_width) *
-                                 hover;
+  const qreal  border_width = style.pen_width +
+                             (style.pen_width_hovered - style.pen_width) * hover;
 
   painter->setBrush(Qt::NoBrush);
   painter->setPen(QPen(border_color, border_width));
-  painter->drawRoundedRect(this->geometry.body_rect,
-                           GN_STYLE->node.rounding_radius,
-                           GN_STYLE->node.rounding_radius);
+  painter->drawRoundedRect(body, radius, radius);
 
   // the selection ring arrives from a few pixels out and lands on the border,
-  // where it sits exactly as the selected border did
+  // with a faint wider ring around it so the node reads as selected where
+  // the ring crosses a busy part of the graph
   if (chosen > 0.)
   {
     const qreal off = GN_STYLE->motion.node_select_travel * (1. - chosen);
 
-    QColor ring = GN_STYLE->node.color_selected;
+    if (style.select_aura_alpha > 0.f)
+    {
+      const qreal a = style.select_aura_offset + off;
+
+      QColor aura = style.color_selected;
+      aura.setAlphaF(aura.alphaF() * style.select_aura_alpha * chosen);
+      painter->setPen(QPen(aura, style.select_aura_width));
+      painter->drawRoundedRect(body.adjusted(-a, -a, a, a), radius + a, radius + a);
+    }
+
+    QColor ring = style.color_selected;
     ring.setAlphaF(ring.alphaF() * chosen);
-    painter->setPen(QPen(ring, GN_STYLE->node.pen_width_selected));
-    painter->drawRoundedRect(this->geometry.body_rect.adjusted(-off, -off, off, off),
-                             GN_STYLE->node.rounding_radius + off,
-                             GN_STYLE->node.rounding_radius + off);
+    painter->setPen(QPen(ring, style.pen_width_selected));
+    painter->drawRoundedRect(body.adjusted(-off, -off, off, off),
+                             radius + off,
+                             radius + off);
   }
 
   // --- Ports
@@ -892,36 +963,40 @@ void GraphicsNode::paint(QPainter                       *painter,
     int align_flag = (this->get_port_type(k) == PortType::IN) ? Qt::AlignLeft
                                                               : Qt::AlignRight;
 
+    // how far this port has answered the pointer, 0..1
+    const qreal heat = this->port_heat(k);
+
     // Draw port labels
-    painter->setPen(GN_STYLE->node.color_port_label);
+    painter->setPen(blend(style.color_port_label, style.color_port_hovered, heat));
     painter->drawText(this->geometry.port_label_rects[k],
                       align_flag,
                       this->get_port_caption(k).c_str());
 
-    // The port ring follows the border, and brightens and thickens as the
-    // pointer reaches the port. The hovered ring keeps a couple of screen
-    // pixels when zoomed out (capped to stay inside the node rect)
-    const qreal heat = this->port_heat(k);
-    const qreal hot_width = std::clamp(2. / lod,
-                                       qreal(GN_STYLE->node.pen_width_hovered),
-                                       8.);
-    painter->setPen(QPen(blend(border_color, GN_STYLE->node.color_port_hovered, heat),
-                         border_width + (hot_width - border_width) * heat));
+    // At rest a port is a dot of its data color seated in the body's edge,
+    // ringed in the body color. Under the pointer it grows a little and the
+    // ring turns bright and keeps a couple of screen pixels when zoomed out
+    // (capped to stay inside the node rect)
+    const qreal hot_width = std::max(qreal(style.port_ring_width),
+                                     std::min(2. / lod, 8.));
+    painter->setPen(
+        QPen(blend(style.color_bg, style.color_port_hovered, heat),
+             style.port_ring_width + (hot_width - style.port_ring_width) * heat));
 
     // Set port brush based on data type compatibility
     std::string data_type = this->get_data_type(k);
-    float       port_radius = GN_STYLE->node.port_radius;
+    float       port_radius = style.port_radius;
     if (!this->data_type_connecting.empty() && data_type != this->data_type_connecting)
     {
-      painter->setBrush(GN_STYLE->node.color_port_not_selectable);
-      port_radius = GN_STYLE->node.port_radius_not_selectable;
+      painter->setBrush(style.color_port_not_selectable);
+      port_radius = style.port_radius_not_selectable;
     }
     else
       painter->setBrush(get_color_from_data_type(data_type));
 
     // Draw the port as a circle (ellipse with equal width and height)
-    port_radius *= 1.f + GN_STYLE->motion.port_hover_growth * float(heat);
-    painter->drawEllipse(this->geometry.port_rects[k].center(), port_radius, port_radius);
+    const qreal r = std::max(0.f, port_radius - style.port_dot_inset) *
+                    (1. + GN_STYLE->motion.port_hover_growth * heat);
+    painter->drawEllipse(this->geometry.port_rects[k].center(), r, r);
   }
 
   // --- Comment

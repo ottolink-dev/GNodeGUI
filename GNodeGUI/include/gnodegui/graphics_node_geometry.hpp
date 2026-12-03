@@ -24,6 +24,7 @@ public:
 
   QSizeF  caption_size;
   QPointF caption_pos;
+  QRectF  caption_icon_rect; // empty without Style::icon_painter
   QPointF widget_pos;
   QRectF  body_rect;
   QRectF  header_rect;
@@ -54,6 +55,8 @@ private:
   float node_width;
   float comment_height;
   float footer_height = 0.f;
+  float body_top = 0.f;
+  float widget_width = 0.f;
 
   float ports_end_y;
 };

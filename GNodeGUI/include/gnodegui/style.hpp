@@ -10,10 +10,17 @@
  * GNU General Public License. See the file LICENSE for the full license.
  */
 #pragma once
+#include <functional>
 #include <map>
+#include <memory>
+#include <string>
 
 #include <QColor>
+#include <QFont>
 #include <QPoint>
+#include <QRectF>
+
+class QPainter;
 
 #define GN_STYLE gngui::Style::get_style()
 
@@ -26,6 +33,17 @@ public:
   Style() = default;
 
   static std::shared_ptr<Style> &get_style();
+
+  // Draws the glyph of a node into a box, in one color. It gets the node's
+  // caption; return false when there is no glyph for it. While it is set,
+  // every header keeps the box, so captions line up. The library has no
+  // artwork of its own: without this, nodes go without glyphs and the header
+  // leaves no room for one. Only used with node.caption_inside_header.
+  std::function<bool(QPainter          *painter,
+                     const QRectF      &rect,
+                     const QColor      &color,
+                     const std::string &name)>
+      icon_painter;
 
   struct Viewer
   {
@@ -93,6 +111,55 @@ public:
 
     std::map<std::string, QColor> color_port_data = {};
     std::map<std::string, QColor> color_category = {};
+
+    // Caption: inside the header band, in a heavier cut; a long caption
+    // widens the node. false puts it back above the node.
+    bool          caption_inside_header = true;
+    QFont::Weight caption_weight = QFont::DemiBold;
+    float         caption_indent = 4.f;      // past padding, from the body's left edge
+    float         caption_highlight = 0.55f; // ink leans to color_port_hovered when
+                                             // hovered or selected
+
+    // Icon box ahead of the caption (only with Style::icon_painter set)
+    float icon_size = 1.7f;  // in cap heights of the caption font
+    float icon_gap = 0.45f;  // between icon and caption, in icon sizes
+    float icon_tint = 0.35f; // ink leans to the category color
+
+    // Header: a wash of the category color with a solid line along the top.
+    // header_alpha 1 and header_line_width 0 give a solid header.
+    float header_alpha = 0.16f;
+    float header_alpha_hovered = 0.21f;
+    float header_alpha_computing = 0.5f; // the wash deepens while computing
+    float header_line_width = 2.5f;
+
+    // Shadow: stacked rounded rects under the body, lifted when hovered or
+    // selected and more while dragged. shadow_layers 0: no shadow.
+    QColor shadow_color = Qt::black;
+    int    shadow_layers = 4;
+    float  shadow_alpha = 0.09f;         // innermost layer at rest
+    float  shadow_alpha_lifted = 0.125f; // innermost layer when hovered or selected
+    float  shadow_falloff = 0.37f;       // outermost layer, relative to innermost
+    float  shadow_spread = 1.6f;         // each layer grows this much
+    float  shadow_spread_lifted = 2.3f;
+    float  shadow_offset = 2.4f;        // innermost layer drops this much
+    float  shadow_offset_step = 0.9f;   // each further layer drops this much more
+    float  shadow_offset_lifted = 1.2f; // extra drop when lifted
+    float  shadow_drag_lift = 0.85f;    // dragging lifts this much past hover
+    float  shadow_min_lod = 0.35f;      // not drawn when zoomed out further
+
+    // Selection: a faint wider ring around the selection ring (alpha 0: none)
+    float select_aura_width = 3.5f;
+    float select_aura_offset = 2.5f;
+    float select_aura_alpha = 0.16f;
+
+    // Pinned: a thin halo off the body
+    float pin_halo_width = 1.5f;
+    float pin_halo_offset = 4.f;
+    float pin_halo_alpha = 0.75f;
+
+    // Ports: a dot of the data color, ringed in color_bg
+    float port_dot_inset = 1.5f; // dot radius is port_radius minus this
+    float port_ring_width = 2.f;
   } node;
 
   struct Link
@@ -157,6 +224,8 @@ public:
     int node_pin_out_ms = 160;     // and out
     int node_compute_in_ms = 140;  // header turns to the computing hatch
     int node_compute_out_ms = 520; // and settles back once the result is in
+    int node_drag_in_ms = 120;     // shadow lifts while the node is dragged
+    int node_drag_out_ms = 200;    // and settles once it is dropped
     int port_hover_in_ms = 120;    // port ring brightens under the pointer
     int port_hover_out_ms = 180;   // and dims
     int link_appear_ms = 160;      // a new link fades in
@@ -169,6 +238,7 @@ public:
 
     float node_appear_scale = 0.96f; // scale a node fades in from
     float node_select_travel = 3.f;  // selection ring starts this far out
+    float node_pin_travel = 2.5f;    // pinned halo starts this far further out
     float port_hover_growth = 0.2f;  // port radius grows by this fraction
   } motion;
 
