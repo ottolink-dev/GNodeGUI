@@ -243,12 +243,14 @@ public:
 
     float dot_alpha = 0.72f; // row dot at rest
     float dot_alpha_active = 0.95f;
-    float dot_min_lightness = 0.33f; // a category color darker than this
-    float dot_lift = 0.5f;           // leans this much to Text
-    float icon_tint = 0.6f;          // glyph ink leans to the category color
+    float dot_min_lightness = 0.272f; // a category color darker than 70/255
+    float dot_lift = 0.55f;           // leans this much to dot_lift_color
+    float icon_tint = 0.6f;           // glyph ink leans to the category color
     float icon_tint_active = 0.85f;
     float scrollbar_alpha = 0.24f;      // thumb while scrolling
     float scrollbar_rest_alpha = 0.65f; // of that, while the pointer is on the list
+
+    QColor dot_lift_color = QColor(200, 200, 200, 255); // see dot_min_lightness
 
     // shadow: stacked rounded rects, like the nodes' (0 layers: none)
     int   shadow_layers = 4;

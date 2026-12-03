@@ -27,9 +27,7 @@
 namespace gngui
 {
 
-QColor category_dot_color(const std::string &top_category,
-                          const QColor      &fallback,
-                          const QColor      &ink)
+QColor category_dot_color(const std::string &top_category, const QColor &fallback)
 {
   const auto &cmap = GN_STYLE->node.color_category;
   auto        it = cmap.find(top_category);
@@ -39,7 +37,7 @@ QColor category_dot_color(const std::string &top_category,
   QColor color = it->second;
   color.setAlpha(255);
   if (color.lightnessF() < GN_STYLE->picker.dot_min_lightness)
-    color = blend(color, ink, GN_STYLE->picker.dot_lift);
+    color = blend(color, GN_STYLE->picker.dot_lift_color, GN_STYLE->picker.dot_lift);
   return color;
 }
 
@@ -407,7 +405,7 @@ void NodePickerPopup::list_browse_rows()
     for (const std::string &part : this->browse_path)
       item.icon += part + "/";
     item.icon += this->browse_path.empty() ? sub + "/" : sub;
-    item.dot_color = category_dot_color(top, this->muted_color, this->text_color);
+    item.dot_color = category_dot_color(top, this->muted_color);
     this->rows.push_back(std::move(item));
   }
 
@@ -417,9 +415,7 @@ void NodePickerPopup::list_browse_rows()
     item.label = e->name;
     item.target_id = e->raw_name;
     item.icon = e->raw_name;
-    item.dot_color = category_dot_color(e->top_category,
-                                        this->muted_color,
-                                        this->text_color);
+    item.dot_color = category_dot_color(e->top_category, this->muted_color);
     this->rows.push_back(std::move(item));
   }
 
@@ -487,9 +483,7 @@ void NodePickerPopup::list_search_rows(const QStringList &tokens)
     item.subtitle = e->category_pretty;
     item.target_id = e->raw_name;
     item.icon = e->raw_name;
-    item.dot_color = category_dot_color(e->top_category,
-                                        this->muted_color,
-                                        this->text_color);
+    item.dot_color = category_dot_color(e->top_category, this->muted_color);
     if (m.pos >= 0)
     {
       item.match_pos = m.pos;
