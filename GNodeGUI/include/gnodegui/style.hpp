@@ -102,6 +102,8 @@ public:
     float  pen_width_selected = 3.f;
     float  port_tip_radius = 2.f;
     float  curvature = 0.5f;
+    float  underlay_width = 5.f;  // soft stroke under a hovered or selected
+    float  underlay_alpha = 0.2f; // solid link, this much wider; alpha 0: none
     QColor color_default = Qt::lightGray;
     QColor color_selected = QColor(80, 250, 123, 255);
   } link;
@@ -141,6 +143,34 @@ public:
     QColor color_bg = QColor(108, 108, 108, 255);
     float  background_fill_alpha = 0.1f;
   } comment;
+
+  // Durations of the graph's transitions, in milliseconds; 0 makes that one
+  // instant. Fade::set_enabled(false) turns all of them off at once.
+  struct Motion
+  {
+    int node_appear_ms = 190;      // a node added to a graph on screen fades in
+    int node_hover_in_ms = 130;    // border to its hovered color and width
+    int node_hover_out_ms = 220;   // and back
+    int node_select_in_ms = 200;   // selection ring lands on the border
+    int node_select_out_ms = 150;  // and lets go
+    int node_pin_in_ms = 200;      // pinned outline fades in
+    int node_pin_out_ms = 160;     // and out
+    int node_compute_in_ms = 140;  // header turns to the computing hatch
+    int node_compute_out_ms = 520; // and settles back once the result is in
+    int port_hover_in_ms = 120;    // port ring brightens under the pointer
+    int port_hover_out_ms = 180;   // and dims
+    int link_appear_ms = 160;      // a new link fades in
+    int link_hover_in_ms = 120;    // color and width towards hovered
+    int link_hover_out_ms = 200;   // and back
+    int link_select_in_ms = 180;   // towards selected
+    int link_select_out_ms = 140;  // and back
+    int zoom_glide_ms = 170;       // mouse wheel zoom
+    int fit_glide_ms = 260;        // zoom to content
+
+    float node_appear_scale = 0.96f; // scale a node fades in from
+    float node_select_travel = 3.f;  // selection ring starts this far out
+    float port_hover_growth = 0.2f;  // port radius grows by this fraction
+  } motion;
 
 private:
   // Disable copy constructor

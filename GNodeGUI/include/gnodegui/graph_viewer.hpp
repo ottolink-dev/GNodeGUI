@@ -9,6 +9,7 @@
 #include <QGraphicsView>
 #include <QJsonObject>
 #include <QTimer>
+#include <QVariantAnimation>
 
 #include "nlohmann/json.hpp"
 
@@ -229,6 +230,20 @@ private:
 
   // smallest view scale allowed, see Style::Viewer::zoom_min
   qreal min_zoom() const;
+
+  // the wheel sets a scale to reach and the view glides there in log-scale,
+  // keeping the scene point under zoom_anchor still; zoom to content glides
+  // scale and center together (durations in Style::Motion)
+  void              stop_view_animations();
+  void              zoom_step(qreal new_scale);
+  QVariantAnimation zoom_glide;
+  qreal             zoom_goal = 0.; // 0: no glide under way
+  QPoint            zoom_anchor;    // in viewport coordinates
+  QVariantAnimation fit_glide;
+  qreal             fit_start_log_scale = 0.;
+  qreal             fit_end_log_scale = 0.;
+  QPointF           fit_start_center;
+  QPointF           fit_end_center;
 
   // --- Members
 

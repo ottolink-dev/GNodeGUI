@@ -7,6 +7,7 @@
 
 #include <QGraphicsPathItem>
 
+#include "gnodegui/fade.hpp"
 #include "gnodegui/graphics_node.hpp"
 #include "nlohmann/json.hpp"
 
@@ -65,6 +66,7 @@ protected:
   // --- QGraphicsItem overrides
 
   QRectF       boundingRect() const override;
+  QVariant     itemChange(GraphicsItemChange change, const QVariant &value) override;
   void         hoverEnterEvent(QGraphicsSceneHoverEvent *event) override;
   void         hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override;
   void         paint(QPainter                       *painter,
@@ -86,6 +88,12 @@ private:
                                       LinkType::DEPORTED,
                                       LinkType::LINEAR,
                                       LinkType::QUADRATIC};
+
+  // motion, 0 at rest and 1 fully in the state named (see Style::Motion)
+  Fade hover_t{[this]() { this->update(); }};
+  Fade select_t{[this]() { this->update(); }};
+  Fade appear_t{[this]() { this->setOpacity(this->appear_t.value()); }, 1.};
+  bool has_appeared = false; // the arrival fade runs once
 
   // node endpoints
   GraphicsNode *node_out = nullptr;
