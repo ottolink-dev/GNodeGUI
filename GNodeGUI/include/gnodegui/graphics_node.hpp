@@ -91,12 +91,12 @@ public:
       connection_dropped;
   std::function<
       void(GraphicsNode *from, int port_from_index, GraphicsNode *to, int port_to_index)>
-                                                                connection_finished;
-  std::function<void(GraphicsNode *from, int port_index)>       connection_started;
-  std::function<void(GraphicsNode *from, int port_index)>       persistent_connection_started;
-  std::function<void(GraphicsLink *link)>                       connection_detached;
-  std::function<void(const std::string &id)>                    selected;
-  std::function<void(const std::string &id)>                    deselected;
+                                                          connection_finished;
+  std::function<void(GraphicsNode *from, int port_index)> connection_started;
+  std::function<void(GraphicsNode *from, int port_index)> persistent_connection_started;
+  std::function<void(GraphicsLink *link)>                 connection_detached;
+  std::function<void(const std::string &id)>              selected;
+  std::function<void(const std::string &id)>              deselected;
   std::function<void(const std::string &id, QPointF scene_pos)> right_clicked;
   std::function<void(const std::string &id)>                    double_clicked;
 
