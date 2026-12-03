@@ -33,11 +33,16 @@ public:
 
   static std::shared_ptr<Style> &get_style();
 
-  // Draws the glyph of a node into a box ahead of its caption, in one color.
-  // It gets the node's caption; return false when there is no glyph for it.
-  // While it is set, every caption keeps the box, so captions line up. The
-  // library has no artwork of its own: without this, nodes go without glyphs
-  // and the caption leaves no room for one.
+  // Draws a glyph into a box, in one color; return false when there is no
+  // glyph for that name. The library has no artwork of its own.
+  //
+  // - Nodes call it with their caption, in a box ahead of the caption. While it
+  //   is set, every caption keeps the box, so captions line up; without it,
+  //   nodes go without glyphs and the caption leaves no room for one.
+  // - The node picker calls it for each row: with a node type ("Gradient"),
+  //   or with a category path ending in a slash ("Erosion/" for a top-level
+  //   category, "Erosion/Hydraulic" for one below it). Rows without a glyph get
+  //   a small dot in the category color.
   std::function<bool(QPainter          *painter,
                      const QRectF      &rect,
                      const QColor      &color,
@@ -65,8 +70,8 @@ public:
     float zoom_min = 0.15f;
     float zoom_max = 3.f;
 
-    // maximum number of matching entries displayed when filtering the new-node
-    // context menu
+    // maximum number of matching entries listed when searching in the node
+    // picker (the add-node popup)
     size_t max_filtered_nodes = 15;
   } viewer;
 
@@ -195,6 +200,70 @@ public:
     float  background_fill_alpha = 0.1f;
   } comment;
 
+  // The node picker (the add-node popup). Its shades come from the
+  // application palette (Window and Text) and mixes of the two, the row dots
+  // from Node::color_category, the shadow color from Node::shadow_color.
+  // Lengths are in pixels.
+  struct Picker
+  {
+    float width = 312.f;
+    float rounding_radius = 10.f;
+    float header_height = 40.f;     // search line
+    float breadcrumb_height = 28.f; // path back up, inside a category
+    float footer_height = 26.f;     // counts and key hints
+    float row_height = 29.f;
+    float list_padding = 5.f;  // above the first row and below the last
+    float visible_rows = 9.5f; // list grows up to this many rows, then scrolls
+    float empty_height = 74.f; // list height with nothing to show
+    float row_inset = 6.f;     // rows and highlight pill, from the card edges
+    float pill_radius = 6.5f;  // highlight pill under the active row
+    float icon_size = 16.f;    // glyph or dot ahead of each row
+    float icon_inset = 6.f;    // from the row's left edge
+    float text_indent = 31.f;  // row label, from the row's left edge
+    float margin = 14.f;       // header and footer text from the card edges
+    float glyph_size = 3.5f;   // half size of the drawn chevrons and cross
+    float glyph_width = 1.4f;  // their stroke
+    float dot_radius = 3.f;    // ahead of a row without a glyph
+    float small_font = 0.84f;  // counts, paths and hints, of the font size
+    float edge_fade = 22.f;    // list fades out this far where it scrolls on
+    float wheel_rows = 2.6f;   // rows per wheel notch
+    float scrollbar_width = 3.f;
+    float scrollbar_min_length = 24.f;
+
+    // shades: the card is the palette's Window with this much Text mixed in,
+    // the rest mix Text into the card (0: card, 1: Text)
+    float surface_mix = 0.08f;  // card surface, a little off the window
+    float border_mix = 0.16f;   // hairline around the card
+    float divider_mix = 0.085f; // lines under the header and above the footer
+    float hover_mix = 0.09f;    // highlight pill
+    float faint_mix = 0.34f;    // counts and hints
+    float muted_mix = 0.5f;     // icons, paths, placeholder
+    float label_mix = 0.86f;    // row label at rest; active rows get Text
+    float match_mix = 0.7f;     // label around the matched part when searching
+
+    float dot_alpha = 0.72f; // row dot at rest
+    float dot_alpha_active = 0.95f;
+    float dot_min_lightness = 0.272f; // a category color darker than 70/255
+    float dot_lift = 0.55f;           // leans this much to dot_lift_color
+    float icon_tint = 0.6f;           // glyph ink leans to the category color
+    float icon_tint_active = 0.85f;
+    float scrollbar_alpha = 0.24f;      // thumb while scrolling
+    float scrollbar_rest_alpha = 0.65f; // of that, while the pointer is on the list
+
+    QColor dot_lift_color = QColor(200, 200, 200, 255); // see dot_min_lightness
+
+    // shadow: stacked rounded rects, like the nodes' (0 layers: none)
+    int   shadow_layers = 4;
+    float shadow_alpha = 0.07f;   // innermost layer
+    float shadow_falloff = 0.33f; // outermost layer, relative to innermost
+    float shadow_spread = 2.4f;   // each layer grows this much
+    float shadow_offset = 1.35f;  // and drops this much
+
+    float appear_travel = 6.f; // the card slides this far in as it appears
+    float slide_travel = 8.f;  // rows slide this far when entering or leaving a category
+    float slide_alpha = 0.35f; // and start from this opacity
+  } picker;
+
   // Durations of the graph's transitions, in milliseconds; 0 makes that one
   // instant. Fade::set_enabled(false) turns all of them off at once.
   struct Motion
@@ -219,6 +288,16 @@ public:
     int link_select_out_ms = 140;  // and back
     int zoom_glide_ms = 170;       // mouse wheel zoom
     int fit_glide_ms = 260;        // zoom to content
+
+    int picker_appear_ms = 170;         // node picker fades in
+    int picker_highlight_in_ms = 115;   // highlight pill shows under a row
+    int picker_highlight_out_ms = 180;  // and goes
+    int picker_highlight_move_ms = 80;  // pill glides to the next row
+    int picker_scroll_ms = 115;         // list scrolls
+    int picker_slide_ms = 145;          // rows slide in a category level
+    int picker_scrollbar_in_ms = 120;   // overlay scrollbar shows
+    int picker_scrollbar_out_ms = 260;  // and fades
+    int picker_scrollbar_hold_ms = 700; // after the last scroll, before fading
 
     float node_appear_scale = 0.96f; // scale a node fades in from
     float node_select_travel = 3.f;  // selection ring starts this far out

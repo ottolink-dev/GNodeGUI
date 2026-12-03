@@ -1,10 +1,10 @@
 #include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_group.hpp"
+#include "gnodegui/node_picker_popup.hpp"
 #include "gnodegui/style.hpp"
 
 #include <QLineEdit>
-#include <QMenu>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -232,7 +232,7 @@ private Q_SLOTS:
     QVERIFY(!viewer.node("c")->isSelected());
   }
 
-  void new_node_menu_filtering_caps_restores_and_reanchors()
+  void new_node_picker_browses_searches_and_caps()
   {
     TestViewer viewer;
 
@@ -250,89 +250,87 @@ private Q_SLOTS:
 
     QCursor::setPos(100, 100);
 
-    QTimer::singleShot(
-        50,
-        []()
-        {
-          QMenu *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
-          QVERIFY(menu);
+    QTimer::singleShot(50,
+                       []()
+                       {
+                         auto *picker = qobject_cast<gngui::NodePickerPopup *>(
+                             QApplication::activePopupWidget());
+                         QVERIFY(picker);
 
-          // Ensure the menu Always closes when this lambda returns (even if a QCOMPARE
-          // fails)
-          const auto guard = qScopeGuard([menu]() { menu->close(); });
+                         // Ensure the picker always closes when this lambda returns (even
+                         // if a QCOMPARE fails)
+                         const auto guard = qScopeGuard(
+                             [picker]()
+                             {
+                               if (picker->isVisible())
+                                 picker->reject();
+                             });
 
-          QLineEdit *filter_box = menu->findChild<QLineEdit *>();
-          QVERIFY(filter_box);
+                         QCOMPARE(picker->objectName(),
+                                  QStringLiteral("gnguiNodePicker"));
 
-          const QPoint initial_pos = menu->pos();
+                         QLineEdit *search = picker->findChild<QLineEdit *>();
+                         QVERIFY(search);
 
-          // --- Broad filter ('e' matches Beta_0..99 = 100 nodes)
+                         const QPoint initial_pos = picker->pos();
+                         using Path = std::vector<std::string>;
 
-          filter_box->setText("e");
-          QCoreApplication::processEvents();
+                         // --- Top level lists the three categories
 
-          std::vector<QAction *> visible_actions;
-          for (QAction *action : menu->actions())
-            if (action->isVisible())
-              visible_actions.push_back(action);
+                         QCOMPARE(picker->get_row_count(), 3);
+                         QVERIFY(picker->is_row_category(0));
+                         QCOMPARE(picker->get_row_label(2), QStringLiteral("CatC"));
 
-          // 1 QWidgetAction (filter_box) + 15 capped items + 1 "...and 85 more"
-          QCOMPARE(visible_actions.size(), size_t(17));
-          QVERIFY(!visible_actions.back()->isEnabled());
-          QCOMPARE(visible_actions.back()->text(), QStringLiteral("…and 85 more"));
-          QCOMPARE(menu->pos(), initial_pos);
+                         // --- Broad search ('e' matches Beta_0..99 = 100 nodes) is
+                         // capped
 
-          // --- Clear filter restores original top-level categories (CatA, CatB, CatC)
+                         search->setText("e");
+                         QCoreApplication::processEvents();
 
-          filter_box->clear();
-          QCoreApplication::processEvents();
+                         QCOMPARE(picker->get_row_count(), 15);
+                         QCOMPARE(picker->get_hidden_match_count(), size_t(85));
+                         QCOMPARE(picker->get_active_row(), 0);
+                         QCOMPARE(picker->pos(), initial_pos);
 
-          visible_actions.clear();
-          for (QAction *action : menu->actions())
-            if (action->isVisible())
-              visible_actions.push_back(action);
+                         // --- Clearing the search brings the categories back
 
-          // 1 QWidgetAction + 3 top-level category submenus
-          QCOMPARE(visible_actions.size(), size_t(4));
-          QVERIFY(visible_actions[1]->menu() != nullptr);
-          QCOMPARE(menu->pos(), initial_pos);
+                         search->clear();
+                         QCoreApplication::processEvents();
 
-          // --- Typing while a category submenu is open forwards to filter_box
+                         QCOMPARE(picker->get_row_count(), 3);
+                         QCOMPARE(picker->get_hidden_match_count(), size_t(0));
+                         QCOMPARE(picker->pos(), initial_pos);
 
-          QAction *cat_c_action = visible_actions[3];
-          QMenu   *cat_c_menu = cat_c_action->menu();
-          QVERIFY(cat_c_menu);
-          menu->setActiveAction(cat_c_action);
-          cat_c_menu->popup(menu->pos() + QPoint(100, 50));
-          QCoreApplication::processEvents();
-          QVERIFY(cat_c_menu->isVisible());
+                         // --- Keyboard browsing: into CatA and back out onto it
 
-          QTest::keyClick(cat_c_menu, Qt::Key_F);
-          QTest::keyClick(cat_c_menu, Qt::Key_L);
-          QCoreApplication::processEvents();
-          QVERIFY(!cat_c_menu->isVisible());
-          QCOMPARE(filter_box->text(), QStringLiteral("fl"));
+                         QTest::keyClick(search, Qt::Key_Down);
+                         QTest::keyClick(search, Qt::Key_Right);
+                         QCOMPARE(picker->get_browse_path(), Path{"CatA"});
+                         QCOMPARE(picker->get_row_label(0), QStringLiteral("Sub1"));
+                         QVERIFY(picker->is_row_category(0));
 
-          filter_box->clear();
-          QCoreApplication::processEvents();
+                         QTest::keyClick(search, Qt::Key_Backspace);
+                         QVERIFY(picker->get_browse_path().empty());
+                         QCOMPARE(picker->get_active_row(), 0);
+                         QCOMPARE(picker->pos(), initial_pos);
 
-          // --- Narrow filter + Return key selects first matching node
+                         // --- Typing inside a category searches every node
 
-          filter_box->setText("Flow_42");
-          QCoreApplication::processEvents();
+                         QTest::keyClick(search, Qt::Key_Down);
+                         QTest::keyClick(search, Qt::Key_Return);
+                         QCOMPARE(picker->get_browse_path(), Path{"CatB"});
 
-          visible_actions.clear();
-          for (QAction *action : menu->actions())
-            if (action->isVisible())
-              visible_actions.push_back(action);
+                         QTest::keyClicks(search, "Flow_42");
+                         QCoreApplication::processEvents();
 
-          // 1 QWidgetAction + 1 exact match ("Flow_42")
-          QCOMPARE(visible_actions.size(), size_t(2));
-          QCOMPARE(visible_actions[1]->text(), QStringLiteral("Flow_42"));
-          QCOMPARE(menu->pos(), initial_pos);
+                         QCOMPARE(picker->get_row_count(), 1);
+                         QCOMPARE(picker->get_row_label(0), QStringLiteral("Flow_42"));
+                         QCOMPARE(picker->pos(), initial_pos);
 
-          QTest::keyClick(filter_box, Qt::Key_Return);
-        });
+                         // --- Return picks the top match
+
+                         QTest::keyClick(search, Qt::Key_Return);
+                       });
 
     const bool created = viewer.execute_new_node_context_menu();
     QVERIFY(created);
