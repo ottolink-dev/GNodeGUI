@@ -268,35 +268,35 @@ public:
   // instant. Fade::set_enabled(false) turns all of them off at once.
   struct Motion
   {
-    int node_appear_ms = 190;      // a node added to a graph on screen fades in
-    int node_hover_in_ms = 130;    // border to its hovered color and width
-    int node_hover_out_ms = 220;   // and back
-    int node_select_in_ms = 200;   // selection ring lands on the border
-    int node_select_out_ms = 150;  // and lets go
-    int node_pin_in_ms = 200;      // pinned outline fades in
-    int node_pin_out_ms = 160;     // and out
-    int node_compute_in_ms = 140;  // header turns to the computing hatch
-    int node_compute_out_ms = 520; // and settles back once the result is in
-    int node_drag_in_ms = 120;     // shadow lifts while the node is dragged
-    int node_drag_out_ms = 200;    // and settles once it is dropped
-    int port_hover_in_ms = 120;    // port ring brightens under the pointer
-    int port_hover_out_ms = 180;   // and dims
-    int link_appear_ms = 160;      // a new link fades in
-    int link_hover_in_ms = 120;    // color and width towards hovered
-    int link_hover_out_ms = 200;   // and back
-    int link_select_in_ms = 180;   // towards selected
-    int link_select_out_ms = 140;  // and back
-    int zoom_glide_ms = 170;       // mouse wheel zoom
-    int fit_glide_ms = 260;        // zoom to content
+    int node_appear_ms = 140;      // a node added to a graph on screen fades in
+    int node_hover_in_ms = 60;     // border to its hovered color and width
+    int node_hover_out_ms = 110;   // and back
+    int node_select_in_ms = 90;    // selection ring lands on the border
+    int node_select_out_ms = 80;   // and lets go
+    int node_pin_in_ms = 120;      // pinned outline fades in
+    int node_pin_out_ms = 100;     // and out
+    int node_compute_in_ms = 100;  // header turns to the computing hatch
+    int node_compute_out_ms = 300; // and settles back once the result is in
+    int node_drag_in_ms = 80;      // shadow lifts while the node is dragged
+    int node_drag_out_ms = 120;    // and settles once it is dropped
+    int port_hover_in_ms = 60;     // port ring brightens under the pointer
+    int port_hover_out_ms = 110;   // and dims
+    int link_appear_ms = 120;      // a new link fades in
+    int link_hover_in_ms = 60;     // color and width towards hovered
+    int link_hover_out_ms = 110;   // and back
+    int link_select_in_ms = 90;    // towards selected
+    int link_select_out_ms = 100;  // and back
+    int zoom_glide_ms = 120;       // mouse wheel zoom
+    int fit_glide_ms = 180;        // zoom to content
 
-    int picker_appear_ms = 170;         // node picker fades in
-    int picker_highlight_in_ms = 115;   // highlight pill shows under a row
-    int picker_highlight_out_ms = 180;  // and goes
-    int picker_highlight_move_ms = 80;  // pill glides to the next row
-    int picker_scroll_ms = 115;         // list scrolls
-    int picker_slide_ms = 145;          // rows slide in a category level
-    int picker_scrollbar_in_ms = 120;   // overlay scrollbar shows
-    int picker_scrollbar_out_ms = 260;  // and fades
+    int picker_appear_ms = 120;         // node picker fades in
+    int picker_highlight_in_ms = 60;    // highlight pill shows under a row
+    int picker_highlight_out_ms = 110;  // and goes
+    int picker_highlight_move_ms = 60;  // pill glides to the next row
+    int picker_scroll_ms = 100;         // list scrolls
+    int picker_slide_ms = 110;          // rows slide in a category level
+    int picker_scrollbar_in_ms = 80;    // overlay scrollbar shows
+    int picker_scrollbar_out_ms = 160;  // and fades
     int picker_scrollbar_hold_ms = 700; // after the last scroll, before fading
 
     float node_appear_scale = 0.96f; // scale a node fades in from
