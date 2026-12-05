@@ -263,7 +263,7 @@ QVariant GraphicsNode::itemChange(GraphicsItemChange change, const QVariant &val
     if (new_selection_state)
       this->select_t.to(1., GN_STYLE->motion.node_select_in_ms, QEasingCurve::OutCubic);
     else
-      this->select_t.to(0., GN_STYLE->motion.node_select_out_ms, QEasingCurve::InOutSine);
+      this->select_t.to(0., GN_STYLE->motion.node_select_out_ms, QEasingCurve::OutCubic);
 
     if (new_selection_state)
     {
@@ -1049,7 +1049,7 @@ void GraphicsNode::set_is_node_pinned(bool new_state)
   if (new_state)
     this->pin_t.to(1., GN_STYLE->motion.node_pin_in_ms, QEasingCurve::OutCubic);
   else
-    this->pin_t.to(0., GN_STYLE->motion.node_pin_out_ms, QEasingCurve::InOutSine);
+    this->pin_t.to(0., GN_STYLE->motion.node_pin_out_ms, QEasingCurve::OutCubic);
   this->update();
 }
 
