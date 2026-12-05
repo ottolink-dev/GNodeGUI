@@ -153,7 +153,7 @@ void NodePickerPopup::leaveEvent(QEvent *event)
     this->active_row = -1;
     this->highlight_alpha.to(0.,
                              GN_STYLE->motion.picker_highlight_out_ms,
-                             QEasingCurve::InCubic);
+                             QEasingCurve::OutCubic);
   }
   this->scrollbar_timer.start();
   this->update();
@@ -621,7 +621,7 @@ void NodePickerPopup::set_active_row(int row, bool ensure_visible, bool snap_pil
   if (row < 0 || row >= this->get_row_count())
   {
     this->active_row = -1;
-    this->highlight_alpha.to(0., motion.picker_highlight_out_ms, QEasingCurve::InCubic);
+    this->highlight_alpha.to(0., motion.picker_highlight_out_ms, QEasingCurve::OutCubic);
     this->update();
     return;
   }
