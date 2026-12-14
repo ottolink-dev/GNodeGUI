@@ -73,4 +73,4 @@ is built as `graph_viewer_demo` (`test` is reserved for CTest).
 
 ## License
 
-This project is licensed under the GPL-3.0 license.
+This project is licensed under the LGPL-2.1 license.
