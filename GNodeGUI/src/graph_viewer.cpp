@@ -9,6 +9,8 @@
 #include <QCursor>
 #include <QKeyEvent>
 #include <QMimeData>
+#include <QNativeGestureEvent>
+#include <QScrollBar>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -1407,12 +1409,40 @@ void GraphViewer::stop_view_animations()
   this->fit_glide.stop();
 }
 
+bool GraphViewer::viewportEvent(QEvent *event)
+{
+  // trackpad pinch (macOS), applied directly around the fingers
+  auto *gesture = dynamic_cast<QNativeGestureEvent *>(event);
+  if (!gesture || gesture->gestureType() != Qt::ZoomNativeGesture)
+    return QGraphicsView::viewportEvent(event);
+
+  this->stop_view_animations();
+  const qreal current = this->transform().m11();
+  this->zoom_anchor = gesture->position().toPoint();
+  this->zoom_step(std::clamp(current * (1. + gesture->value()),
+                             std::min(this->min_zoom(), current),
+                             std::max<qreal>(GN_STYLE->viewer.zoom_max, current)));
+  return true;
+}
+
 void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
+  // touchpad two-finger scroll pans (pixel deltas: macOS touch surfaces), pinch
+  // zooms (viewportEvent), Cmd + scroll and a mouse wheel zoom
+  if (!event->pixelDelta().isNull() && !(event->modifiers() & Qt::ControlModifier))
+  {
+    this->stop_view_animations();
+    auto *h = this->horizontalScrollBar(), *v = this->verticalScrollBar();
+    h->setValue(h->value() - event->pixelDelta().x());
+    v->setValue(v->value() - event->pixelDelta().y());
+    return;
+  }
+
+  // touchpad momentum (after the fingers lift) would keep zooming
   const int delta_y = event->angleDelta().y();
-  if (delta_y == 0)
+  if (delta_y == 0 || event->phase() == Qt::ScrollMomentum)
     return;
 
   this->fit_glide.stop();
@@ -1435,7 +1465,9 @@ void GraphViewer::wheelEvent(QWheelEvent *event)
   this->zoom_anchor = event->position().toPoint();
   this->zoom_glide.stop();
 
-  if (!Fade::is_enabled() || GN_STYLE->motion.zoom_glide_ms <= 0)
+  // a touchpad streams small steps: follow them, a glide per step stutters
+  if (!event->pixelDelta().isNull() || !Fade::is_enabled() ||
+      GN_STYLE->motion.zoom_glide_ms <= 0)
   {
     this->zoom_goal = 0.;
     this->zoom_step(target);
