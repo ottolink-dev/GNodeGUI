@@ -10,6 +10,7 @@
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QNativeGestureEvent>
+#include <QPointingDevice>
 #include <QScrollBar>
 #include <QTimer>
 #include <QToolTip>
@@ -1425,13 +1426,26 @@ bool GraphViewer::viewportEvent(QEvent *event)
   return true;
 }
 
+// A touchpad scroll comes in phases or from a device Qt knows as a touchpad. A
+// mouse wheel has neither, even when it reports pixel deltas (Linux, high
+// resolution wheels), and keeps zooming.
+static bool is_touchpad_scroll(const QWheelEvent *event)
+{
+  if (event->phase() != Qt::NoScrollPhase)
+    return true;
+
+  const QPointingDevice *device = event->pointingDevice();
+  return device && device->type() == QInputDevice::DeviceType::TouchPad;
+}
+
 void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
-  // touchpad two-finger scroll pans (pixel deltas: macOS touch surfaces), pinch
-  // zooms (viewportEvent), Cmd + scroll and a mouse wheel zoom
-  if (!event->pixelDelta().isNull() && !(event->modifiers() & Qt::ControlModifier))
+  // touchpad two-finger scroll pans, pinch zooms (viewportEvent), Cmd + scroll
+  // and a mouse wheel zoom
+  const bool touchpad = is_touchpad_scroll(event) && !event->pixelDelta().isNull();
+  if (touchpad && !(event->modifiers() & Qt::ControlModifier))
   {
     this->stop_view_animations();
     auto *h = this->horizontalScrollBar(), *v = this->verticalScrollBar();
@@ -1466,8 +1480,7 @@ void GraphViewer::wheelEvent(QWheelEvent *event)
   this->zoom_glide.stop();
 
   // a touchpad streams small steps: follow them, a glide per step stutters
-  if (!event->pixelDelta().isNull() || !Fade::is_enabled() ||
-      GN_STYLE->motion.zoom_glide_ms <= 0)
+  if (touchpad || !Fade::is_enabled() || GN_STYLE->motion.zoom_glide_ms <= 0)
   {
     this->zoom_goal = 0.;
     this->zoom_step(target);
