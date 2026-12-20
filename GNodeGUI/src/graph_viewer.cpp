@@ -7,11 +7,11 @@
 #include <iostream>
 
 #include <QCursor>
+#include <QEventLoop>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
-#include <QScrollBar>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -66,6 +66,8 @@ GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent
   this->setDragMode(QGraphicsView::NoDrag);
   this->setFocusPolicy(Qt::StrongFocus);
   this->setAcceptDrops(true);
+  // one rect: links clipped to the default's many small ones are slow to draw
+  this->setViewportUpdateMode(QGraphicsView::BoundingRectViewportUpdate);
 
   this->setScene(new QGraphicsScene());
   this->scene()->setSceneRect(-MAX_SIZE, -MAX_SIZE, (MAX_SIZE * 2), (MAX_SIZE * 2));
@@ -610,7 +612,14 @@ bool GraphViewer::execute_new_node_context_menu()
 
   NodePickerPopup picker(this->node_inventory, QCursor::pos(), this);
 
-  if (picker.exec() == QDialog::Accepted && !picker.get_chosen_node().empty())
+  // not exec(): it is modal, and macOS then drops the clicks outside the popup and
+  // the release of the one that opened it, which leaves the button held for Qt
+  QEventLoop loop;
+  this->connect(&picker, &QDialog::finished, &loop, &QEventLoop::quit);
+  picker.show();
+  loop.exec();
+
+  if (picker.result() == QDialog::Accepted && !picker.get_chosen_node().empty())
   {
     Q_EMIT this->new_node_request(picker.get_chosen_node(), mouse_scene_pos);
     return true;
@@ -1428,7 +1437,7 @@ bool GraphViewer::viewportEvent(QEvent *event)
 
 // A touchpad scroll comes in phases or from a device Qt knows as a touchpad. A
 // mouse wheel has neither, even when it reports pixel deltas (Linux, high
-// resolution wheels), and keeps zooming.
+// resolution wheels), and zooms with a glide.
 static bool is_touchpad_scroll(const QWheelEvent *event)
 {
   if (event->phase() != Qt::NoScrollPhase)
@@ -1442,17 +1451,7 @@ void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
-  // touchpad two-finger scroll pans, pinch zooms (viewportEvent), Cmd + scroll
-  // and a mouse wheel zoom
   const bool touchpad = is_touchpad_scroll(event) && !event->pixelDelta().isNull();
-  if (touchpad && !(event->modifiers() & Qt::ControlModifier))
-  {
-    this->stop_view_animations();
-    auto *h = this->horizontalScrollBar(), *v = this->verticalScrollBar();
-    h->setValue(h->value() - event->pixelDelta().x());
-    v->setValue(v->value() - event->pixelDelta().y());
-    return;
-  }
 
   // touchpad momentum (after the fingers lift) would keep zooming
   const int delta_y = event->angleDelta().y();

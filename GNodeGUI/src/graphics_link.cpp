@@ -293,8 +293,7 @@ QPainterPath GraphicsLink::shape() const
 {
   QPainterPathStroker stroker;
   stroker.setWidth(40);
-  QPainterPath widened_path = stroker.createStroke(path());
-  return widened_path.united(path());
+  return stroker.createStroke(path());
 }
 
 LinkType GraphicsLink::toggle_link_type()

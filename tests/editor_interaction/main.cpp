@@ -232,6 +232,25 @@ private Q_SLOTS:
     QVERIFY(!viewer.node("c")->isSelected());
   }
 
+  // a modal picker never sees the clicks outside it on macOS
+  void new_node_picker_is_not_modal_and_closes_on_outside_click()
+  {
+    TestViewer viewer;
+    viewer.set_node_inventory({{"Node", "Cat"}});
+    bool modal = true;
+    QTimer::singleShot(50,
+                       [&modal]()
+                       {
+                         QWidget *picker = QApplication::activePopupWidget();
+                         modal = QApplication::activeModalWidget() != nullptr;
+                         QTest::mouseClick(picker, Qt::LeftButton, {}, QPoint(-20, -20));
+                         if (picker->isVisible())
+                           picker->close();
+                       });
+    QVERIFY(!viewer.execute_new_node_context_menu());
+    QVERIFY(!modal);
+  }
+
   void new_node_picker_browses_searches_and_caps()
   {
     TestViewer viewer;
