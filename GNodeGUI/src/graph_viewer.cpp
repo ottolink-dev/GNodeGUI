@@ -11,6 +11,7 @@
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QNativeGestureEvent>
+#include <QPointer>
 #include <QPointingDevice>
 #include <QTimer>
 #include <QToolTip>
@@ -610,18 +611,30 @@ bool GraphViewer::execute_new_node_context_menu()
   // backup mouse position
   const QPointF mouse_scene_pos = this->get_mouse_scene_pos();
 
-  NodePickerPopup picker(this->node_inventory, QCursor::pos(), this);
+  QPointer<GraphViewer>     self(this);
+  auto                     *picker = new NodePickerPopup(this->node_inventory,
+                                                         QCursor::pos(),
+                                                         this);
+  QPointer<NodePickerPopup> picker_guard(picker);
 
   // not exec(): it is modal, and macOS then drops the clicks outside the popup and
   // the release of the one that opened it, which leaves the button held for Qt
   QEventLoop loop;
-  this->connect(&picker, &QDialog::finished, &loop, &QEventLoop::quit);
-  picker.show();
+  QObject::connect(picker, &QDialog::finished, &loop, &QEventLoop::quit);
+  QObject::connect(picker, &QObject::destroyed, &loop, &QEventLoop::quit);
+  picker->show();
   loop.exec();
 
-  if (picker.result() == QDialog::Accepted && !picker.get_chosen_node().empty())
+  if (!self || !picker_guard)
+    return false;
+
+  const bool        accepted = picker->result() == QDialog::Accepted;
+  const std::string chosen = picker->get_chosen_node();
+  picker->deleteLater();
+
+  if (accepted && !chosen.empty())
   {
-    Q_EMIT this->new_node_request(picker.get_chosen_node(), mouse_scene_pos);
+    Q_EMIT this->new_node_request(chosen, mouse_scene_pos);
     return true;
   }
 

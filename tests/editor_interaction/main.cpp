@@ -238,17 +238,27 @@ private Q_SLOTS:
     TestViewer viewer;
     viewer.set_node_inventory({{"Node", "Cat"}});
     bool modal = true;
+    bool closed_by_click = false;
     QTimer::singleShot(50,
-                       [&modal]()
+                       [&modal, &closed_by_click]()
                        {
                          QWidget *picker = QApplication::activePopupWidget();
+                         QVERIFY(picker);
+
+                         const auto guard = qScopeGuard(
+                             [picker]()
+                             {
+                               if (picker->isVisible())
+                                 picker->close();
+                             });
+
                          modal = QApplication::activeModalWidget() != nullptr;
                          QTest::mouseClick(picker, Qt::LeftButton, {}, QPoint(-20, -20));
-                         if (picker->isVisible())
-                           picker->close();
+                         closed_by_click = !picker->isVisible();
                        });
     QVERIFY(!viewer.execute_new_node_context_menu());
     QVERIFY(!modal);
+    QVERIFY(closed_by_click);
   }
 
   void new_node_picker_browses_searches_and_caps()
