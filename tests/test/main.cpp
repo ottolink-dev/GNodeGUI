@@ -53,11 +53,11 @@ public:
 
   gngui::PortType get_port_type(int port_index) const
   {
-    std::vector<gngui::PortType> vec = {gngui::PortType::IN,
-                                        gngui::PortType::IN,
-                                        gngui::PortType::OUT,
-                                        gngui::PortType::IN,
-                                        gngui::PortType::OUT};
+    std::vector<gngui::PortType> vec = {gngui::PortType::Input,
+                                        gngui::PortType::Input,
+                                        gngui::PortType::Output,
+                                        gngui::PortType::Input,
+                                        gngui::PortType::Output};
     return vec[port_index];
   }
 
@@ -141,10 +141,10 @@ public:
 
   gngui::PortType get_port_type(int port_index) const
   {
-    std::vector<gngui::PortType> vec = {gngui::PortType::IN,
-                                        gngui::PortType::OUT,
-                                        gngui::PortType::IN,
-                                        gngui::PortType::OUT};
+    std::vector<gngui::PortType> vec = {gngui::PortType::Input,
+                                        gngui::PortType::Output,
+                                        gngui::PortType::Input,
+                                        gngui::PortType::Output};
     return vec[port_index];
   }
 

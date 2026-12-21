@@ -7,13 +7,9 @@
 namespace gngui
 {
 
-// Initialize the static member
-std::shared_ptr<Style> Style::instance = nullptr;
-
 std::shared_ptr<Style> &Style::get_style()
 {
-  if (!instance)
-    instance = std::make_shared<Style>();
+  static std::shared_ptr<Style> instance = std::make_shared<Style>();
   return instance;
 }
 

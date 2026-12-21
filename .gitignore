@@ -1,0 +1,6 @@
+build/
+build-*/
+.idea/
+.vscode/
+*.user
+*.autosave

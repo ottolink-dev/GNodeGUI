@@ -2,12 +2,16 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #pragma once
-#include <functional>
+#include <map>
+#include <optional>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include <QGraphicsItem>
 #include <QGraphicsView>
-#include <QJsonObject>
+#include <QPointF>
 #include <QTimer>
 #include <QVariantAnimation>
 
@@ -38,8 +42,9 @@ class GraphViewer : public QGraphicsView
 
 public:
   explicit GraphViewer(std::string id = "graph", QWidget *parent = nullptr);
+  ~GraphViewer() override;
 
-  // --- Serializzation
+  // --- Serialization
 
   void           json_from(nlohmann::json json, bool clear_existing_content = true);
   nlohmann::json json_to() const;
@@ -48,10 +53,11 @@ public:
 
   void        add_group(); // around the selected nodes, if any
   void        add_item(QGraphicsItem *item, QPointF scene_pos = QPointF(0.f, 0.f));
-  void        add_link(const std::string &id_out,
-                       const std::string &port_id_out,
-                       const std::string &to_in,
-                       const std::string &port_id_in);
+  void        add_link(const std::string      &id_out,
+                       const std::string      &port_id_out,
+                       const std::string      &to_in,
+                       const std::string      &port_id_in,
+                       std::optional<LinkType> link_type = std::nullopt);
   std::string add_node(NodeProxy         *p_node_proxy,
                        QPointF            scene_pos,
                        const std::string &node_id = "");
@@ -223,11 +229,12 @@ private Q_SLOTS:
   void on_persistent_connection_started(GraphicsNode *from_node, int port_index);
 
 private:
-  void cancel_persistent_connection();
+  void clear_connection_state();
   void delete_graphics_link(GraphicsLink *,
                             bool link_will_be_replaced = false,
                             bool notify = true);
   void delete_graphics_node(GraphicsNode *p_node, bool notify = true);
+  void update_connection_drag(const QPointF &scene_pos);
 
   // smallest view scale allowed, see Style::Viewer::zoom_min
   qreal min_zoom() const;
@@ -256,10 +263,17 @@ private:
   // all nodes available store as a map of (node type, node category)
   std::map<std::string, std::string> node_inventory;
 
-  GraphicsLink *temp_link = nullptr;   // Temporary link
+  // O(1) lookup table for active GraphicsNodes owned by the scene
+  std::unordered_map<std::string, GraphicsNode *> nodes_by_id;
+
+  GraphicsLink *temp_link = nullptr; // Temporary link
+  QPointF       temp_link_start;
   GraphicsNode *source_node = nullptr; // Source node for the connection
+  GraphicsNode *hovered_target_node = nullptr;
   int           source_port_index = -1;
   bool          is_persistent_connection_active = false;
+  bool          is_rubber_band_selecting = false;
+  bool          suppress_next_context_menu = false;
   LinkType      current_link_type = LinkType::CUBIC;
   bool          is_selecting_all = false;
 
