@@ -2,6 +2,13 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #pragma once
+#include <string>
+#include <vector>
+
+#include <QFontMetrics>
+#include <QPointF>
+#include <QRectF>
+#include <QSizeF>
 
 #include "gnodegui/node_proxy.hpp"
 
@@ -30,33 +37,31 @@ public:
   QRectF  header_rect;
   QRectF  comment_rect;
   QRectF  footer_rect;
-  int     full_width;
-  int     full_height;
+  int     full_width = 0;
+  int     full_height = 0;
 
   std::vector<QRectF> port_label_rects;
   std::vector<QRectF> port_rects;
 
 private:
-  void compute_base_metrics(QFontMetrics &fm);
+  void compute_base_metrics(const QFontMetrics &fm);
 
   void compute_body_and_header();
-  void compute_caption(const QFontMetrics &fm);
+  void compute_caption(const QFontMetrics &fm, const NodeProxy &node_proxy);
   void compute_comment_height(const QFontMetrics &fm, const std::string &comment);
-  void compute_full_dimensions(const QSizeF &widget_size);
+  void compute_full_dimensions(const QSizeF &widget_size, const NodeProxy &node_proxy);
   void compute_node_width(const QSizeF &widget_size);
-  void compute_ports(const QFontMetrics &fm);
+  void compute_ports(const QFontMetrics &fm, const NodeProxy &node_proxy);
   void compute_widget_position();
 
-  NodeProxy *p_node_proxy; // Pointer to the associated node proxy
-
-  float line_height;
-  float margin;
-  float header_gap;
-  float node_width;
-  float comment_height;
+  float line_height = 0.f;
+  float margin = 0.f;
+  float header_gap = 0.f;
+  float node_width = 0.f;
+  float comment_height = 0.f;
   float footer_height = 0.f;
 
-  float ports_end_y;
+  float ports_end_y = 0.f;
 };
 
 } // namespace gngui

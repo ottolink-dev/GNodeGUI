@@ -87,8 +87,6 @@ public:
     float vertical_stretching = 1.3f;
     float header_height_scale = 1.2f;
 
-    bool reload_button = true;
-    bool settings_button = true;
     bool show_compute_time = true; // running while computed, then the last one
 
     QColor color_bg = QColor(102, 102, 102, 255);
@@ -104,6 +102,7 @@ public:
     QColor color_port_label = Qt::white;
 
     QColor color_port_hovered = Qt::white; // QColor(180, 180, 180, 255);
+    // unused internally; kept because Hesiod assigns it in apply_global_style.cpp
     QColor color_port_selected = QColor(80, 250, 123, 255);
 
     float pen_width = 1.5;
@@ -311,9 +310,6 @@ private:
 
   // Disable assignment operator
   Style &operator=(const Style &) = delete;
-
-  // Static member to hold the singleton instance
-  static std::shared_ptr<Style> instance;
 };
 
 QColor get_color_from_data_type(const std::string &data_type);

@@ -1,6 +1,8 @@
 /* Copyright (c) 2025 Otto Link. Distributed under the terms of the GNU General
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
+#include <climits>
+
 #include <QApplication>
 #include <QGraphicsScene>
 #include <QGraphicsView>
@@ -19,7 +21,6 @@ GraphicsComment::GraphicsComment(QGraphicsItem *parent) : QGraphicsRectItem(pare
   this->setFlag(QGraphicsItem::ItemIsSelectable, true);
   this->setFlag(QGraphicsItem::ItemIsMovable, true);
   this->setAcceptHoverEvents(true);
-  this->setRect(0.f, 0.f, GN_STYLE->comment.width, 128.f);
   this->setZValue(-2);
 
   this->set_comment_text("Comment.");
@@ -28,14 +29,15 @@ GraphicsComment::GraphicsComment(QGraphicsItem *parent) : QGraphicsRectItem(pare
 void GraphicsComment::json_from(const nlohmann::json &json)
 {
   if (json.contains("position") && json["position"].is_array() &&
-      json["position"].size() == 2)
+      json["position"].size() == 2 && json["position"][0].is_number() &&
+      json["position"][1].is_number())
   {
-    float x = json["position"][0].get<float>();
-    float y = json["position"][1].get<float>();
+    const float x = json["position"][0].get<float>();
+    const float y = json["position"][1].get<float>();
     this->setPos(x, y);
   }
 
-  if (json.contains("comment_text"))
+  if (json.contains("comment_text") && json["comment_text"].is_string())
     this->set_comment_text(json["comment_text"].get<std::string>());
 }
 
@@ -59,14 +61,15 @@ void GraphicsComment::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event)
 
   // dialog
   bool    ok = false;
-  QString new_caption = QInputDialog::getMultiLineText(parent,
-                                                       "Edit Caption",
-                                                       "Enter new caption:",
-                                                       this->comment_text.c_str(),
-                                                       &ok);
+  QString new_comment = QInputDialog::getMultiLineText(
+      parent,
+      "Edit Comment",
+      "Enter new comment:",
+      QString::fromStdString(this->comment_text),
+      &ok);
 
-  if (ok && !new_caption.isEmpty())
-    this->set_comment_text(new_caption.toStdString());
+  if (ok)
+    this->set_comment_text(new_comment.toStdString());
 
   QGraphicsRectItem::mouseDoubleClickEvent(event);
 }
@@ -110,14 +113,18 @@ void GraphicsComment::set_comment_text(const std::string &new_comment_text)
 {
   this->comment_text = new_comment_text;
 
-  // measure text
+  // match the horizontal padding applied in paint() so wrapped lines do not clip
+  const float padding = 2.f * GN_STYLE->comment.rounding_radius;
+  const int   text_width = std::max(1, static_cast<int>(GN_STYLE->comment.width -
+                                                        2.f * padding));
+
   QFontMetrics fm(QApplication::font());
   QRect        bounding_rect = fm.boundingRect(
-      QRect(0, 0, (int)GN_STYLE->comment.width, INT_MAX),
+      QRect(0, 0, text_width, INT_MAX),
       Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
       QString::fromStdString(new_comment_text));
 
-  float height = (float)bounding_rect.height() + 4.f * GN_STYLE->comment.rounding_radius;
+  const float height = static_cast<float>(bounding_rect.height()) + 2.f * padding;
 
   this->setRect(0.f, 0.f, GN_STYLE->comment.width, height);
 

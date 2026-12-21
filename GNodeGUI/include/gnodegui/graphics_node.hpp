@@ -3,21 +3,22 @@
  * this software. */
 #pragma once
 #include <functional>
-#include <memory>
+#include <string>
+#include <vector>
 
+#include <QColor>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QGraphicsRectItem>
-#include <QMouseEvent>
+#include <QIcon>
 #include <QPointer>
+#include <QString>
 #include <QWidget>
 
 #include "nlohmann/json.hpp"
 
 #include "gnodegui/fade.hpp"
-#include "gnodegui/graphics_link.hpp"
 #include "gnodegui/graphics_node_geometry.hpp"
-#include "gnodegui/logger.hpp"
 #include "gnodegui/node_proxy.hpp"
 
 namespace gngui
@@ -29,45 +30,57 @@ class GraphicsNode : public QGraphicsRectItem
 {
 public:
   GraphicsNode(QPointer<NodeProxy> p_proxy, QGraphicsItem *parent = nullptr);
-  ~GraphicsNode();
+  ~GraphicsNode() override;
 
-  // --- Serializzation
+  // --- Serialization
 
   void           json_from(const nlohmann::json &json);
   nlohmann::json json_to() const;
 
   // --- Getters
 
-  std::string                 get_caption() const;
-  std::string                 get_category() const;
-  std::vector<std::string>    get_category_splitted(char delimiter = '/') const;
-  std::string                 get_data_type(int port_index) const;
-  const GraphicsNodeGeometry &get_geometry() const;
-  std::string                 get_id() const;
-  std::string                 get_main_category() const;
-  int                         get_nports() const;
-  std::string                 get_port_caption(int port_index) const;
-  std::string                 get_port_id(int port_index) const;
-  int                         get_port_index(const std::string &id) const;
-  PortType                    get_port_type(int port_index) const;
-  NodeProxy                  *get_proxy_ref();
-  const NodeProxy            *get_proxy_ref() const;
-  bool                        is_port_available(int port_index);
+  const std::vector<GraphicsLink *> &get_attached_links() const;
+  std::string                        get_caption() const;
+  std::string                        get_category() const;
+  std::vector<std::string>           get_category_splitted(char delimiter = '/') const;
+  std::string                        get_data_type(int port_index) const;
+  const GraphicsNodeGeometry        &get_geometry() const;
+  int                                get_hovered_port_index() const;
+  std::string                        get_id() const;
+  std::string                        get_main_category() const;
+  int                                get_nports() const;
+  std::string                        get_port_caption(int port_index) const;
+  std::string                        get_port_id(int port_index) const;
+  int                                get_port_index(const std::string &id) const;
+  PortType                           get_port_type(int port_index) const;
+  NodeProxy                         *get_proxy_ref();
+  const NodeProxy                   *get_proxy_ref() const;
+  QWidget                           *get_widget() const;
+  bool                               is_port_available(int port_index) const;
 
   // --- Setters
 
+  void set_connecting_data_type(const std::string &data_type);
   void set_is_node_pinned(bool new_state);
   void set_is_port_connected(int port_index, GraphicsLink *p_link);
-  int  get_hovered_port_index() const;
   void set_p_proxy(QPointer<NodeProxy> new_p_proxy);
 
-  void     set_widget(QWidget *new_widget, QSize widget_size = QSize());
-  void     set_widget_visibility(bool is_visible);
-  QWidget *get_widget() const;
+  void set_widget(QWidget *new_widget, QSize widget_size = QSize());
+  void set_widget_visibility(bool is_visible);
+
+  // --- Link bookkeeping (called by GraphicsLink)
+
+  void add_attached_link(GraphicsLink *p_link);
+  void remove_attached_link(GraphicsLink *p_link);
 
   // --- UI
 
+  void refresh_geometry();
+  void reset_is_port_hovered();
   void update_geometry();
+  void update_port_hover_for_connection(const QPointF      &scene_pos,
+                                        const GraphicsNode *source_node,
+                                        int                 source_port_index);
 
   // --- "slots" equivalent
   void on_compute_finished();
@@ -114,29 +127,33 @@ protected:
   void     hoverMoveEvent(QGraphicsSceneHoverEvent *event) override;
   QRectF   boundingRect() const override;
   QVariant itemChange(GraphicsItemChange change, const QVariant &value) override;
-  void     mouseMoveEvent(QGraphicsSceneMouseEvent *event);
+  void     mouseMoveEvent(QGraphicsSceneMouseEvent *event) override;
   void     mousePressEvent(QGraphicsSceneMouseEvent *event) override;
   void     mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override;
   void     mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event) override;
-  bool     sceneEventFilter(QGraphicsItem *watched, QEvent *event) override;
 
   virtual void paint(QPainter                       *painter,
                      const QStyleOptionGraphicsItem *option,
                      QWidget                        *widget) override;
 
 private:
+  void   connect_proxy_signals();
+  void   detach_proxy_widget();
+  void   disconnect_proxy_signals();
   QSizeF get_widget_size() const;
+  void   update_compute_footer();
+  void   update_tooltip();
 
   // --- Hover state
 
   bool update_is_port_hovered(QPointF scene_pos);
   void update_links();
-  void reset_is_port_hovered();
 
   // --- Members
 
   QPointer<NodeProxy>          p_proxy;
   QMetaObject::Connection      proxy_ports_changed_connection;
+  QMetaObject::Connection      proxy_comment_changed_connection;
   GraphicsNodeGeometry         geometry;
   std::string                  current_comment;
   QSizeF                       current_widget_size;
@@ -144,7 +161,8 @@ private:
   bool                         is_node_hovered = false;
   bool                         is_node_pinned = false;
   std::vector<bool>            is_port_hovered;
-  std::vector<GraphicsLink *>  connected_link_ref; // owned by GraphViewer
+  std::vector<GraphicsLink *>  connected_link_ref; // indexed by port, owned by GraphViewer
+  std::vector<GraphicsLink *>  attached_links;     // adjacency list, owned by GraphViewer
   std::vector<std::string>     known_port_ids;
   bool                         is_node_computing = false;
   QElapsedTimer                compute_clock;   // started with the computation
@@ -156,9 +174,10 @@ private:
   bool                         has_connection_started = false;
   bool                         is_port_pressed = false;
   GraphicsNode                *node_from = nullptr;
-  int                          port_index_from;
+  int                          port_index_from = -1;
   std::string                  data_type_connecting = "";
   QGraphicsProxyWidget        *proxy_widget = nullptr; // owned by this
+  QObject                     *widget_resize_filter = nullptr;
 
   // --- Motion: each is 0 at rest and 1 fully in the state it names, the
   // painter blends between the two looks (durations in Style::Motion)

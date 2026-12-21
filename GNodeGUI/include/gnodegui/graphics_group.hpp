@@ -2,15 +2,16 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #pragma once
-#include <memory>
+#include <string>
 
 #include "nlohmann/json.hpp"
 
+#include <QColor>
 #include <QCursor>
 #include <QGraphicsRectItem>
 #include <QGraphicsSceneMouseEvent>
-
-#include "gnodegui/logger.hpp"
+#include <QGraphicsTextItem>
+#include <QList>
 
 namespace gngui
 {
@@ -36,7 +37,7 @@ protected:
     TOP_RIGHT,
     BOTTOM_LEFT,
     BOTTOM_RIGHT,
-  } current_corner;
+  } current_corner = NONE;
 
   void     contextMenuEvent(QGraphicsSceneContextMenuEvent *event) override;
   void     hoverEnterEvent(QGraphicsSceneHoverEvent *event) override;
@@ -64,11 +65,12 @@ private:
 
   bool is_hovered = false;
 
-  bool    resizing;
+  bool    resizing = false;
   QPointF resize_start_pos;
-  qreal   resize_handle_size; // Size of the corner area for resizing
+  QRectF  resize_origin_rect;
+  qreal   resize_handle_size = 20.; // Size of the corner area for resizing
 
-  bool                   dragging;
+  bool                   dragging = false;
   QPointF                drag_start_pos;
   QList<QGraphicsItem *> selected_items;
 };

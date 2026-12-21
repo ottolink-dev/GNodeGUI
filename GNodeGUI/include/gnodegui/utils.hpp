@@ -16,6 +16,10 @@
 #include <QGraphicsItem>
 #include <QRectF>
 
+#include "nlohmann/json.hpp"
+
+#include "gnodegui/logger.hpp"
+
 namespace gngui
 {
 
@@ -27,13 +31,26 @@ std::vector<std::string> split_string(const std::string &string, char delimiter)
 template <typename T>
 inline void json_safe_get(const nlohmann::json &j, const std::string &key, T &value)
 {
-  if (j.contains(key))
-  {
-    value = j.at(key).get<T>();
-  }
-  else
+  if (!j.is_object() || !j.contains(key))
   {
     Logger::log()->error("Required json key \"{}\" not found.", key);
+    return;
+  }
+
+  const auto &entry = j.at(key);
+  if (entry.is_null())
+  {
+    Logger::log()->error("Json key \"{}\" is null.", key);
+    return;
+  }
+
+  try
+  {
+    value = entry.get<T>();
+  }
+  catch (const nlohmann::json::exception &e)
+  {
+    Logger::log()->error("Json key \"{}\" has invalid type: {}", key, e.what());
   }
 }
 

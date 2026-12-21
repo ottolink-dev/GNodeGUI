@@ -1,19 +1,25 @@
 /* Copyright (c) 2024 Otto Link. Distributed under the terms of the GNU General
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
+#include <algorithm>
+
 #include <QAction>
 #include <QGraphicsProxyWidget>
 #include <QGraphicsScene>
+#include <QGraphicsView>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMenu>
 #include <QPainter>
 #include <QPixmap>
+#include <QPointer>
 #include <QStyle>
 #include <QTimer>
 
+#include "gnodegui/graphics_comment.hpp"
 #include "gnodegui/graphics_group.hpp"
 #include "gnodegui/graphics_link.hpp"
+#include "gnodegui/graphics_node.hpp"
 #include "gnodegui/logger.hpp"
 #include "gnodegui/style.hpp"
 #include "gnodegui/utils.hpp"
@@ -32,8 +38,7 @@ QPixmap create_colored_pixmap(const QColor &color, QSize size = QSize(64, 16))
   return pixmap;
 }
 
-GraphicsGroup::GraphicsGroup(QGraphicsItem *parent)
-    : QGraphicsRectItem(parent), resizing(false), resize_handle_size(20.f)
+GraphicsGroup::GraphicsGroup(QGraphicsItem *parent) : QGraphicsRectItem(parent)
 {
   this->setFlag(QGraphicsItem::ItemIsSelectable, true);
   this->setFlag(QGraphicsItem::ItemIsMovable, true);
@@ -99,12 +104,12 @@ void GraphicsGroup::contextMenuEvent(QGraphicsSceneContextMenuEvent *event)
     // event is done with it
     if (selected_action == ungroup)
     {
-      QGraphicsScene *scene = this->scene();
+      QPointer<QGraphicsScene> safe_scene = this->scene();
       QTimer::singleShot(0,
-                         scene,
-                         [scene, this]()
+                         safe_scene,
+                         [safe_scene, this]()
                          {
-                           if (scene->items().contains(this))
+                           if (safe_scene && safe_scene->items().contains(this))
                              clean_delete_graphics_item(this);
                          });
     }
@@ -190,7 +195,7 @@ void GraphicsGroup::hoverMoveEvent(QGraphicsSceneHoverEvent *event)
 
 QVariant GraphicsGroup::itemChange(GraphicsItemChange change, const QVariant &value)
 {
-  if (change == QGraphicsItem::ItemSceneChange && scene())
+  if (change == QGraphicsItem::ItemSceneHasChanged && this->scene())
     rearrange_z_order_by_size();
   return QGraphicsRectItem::itemChange(change, value);
 }
@@ -264,8 +269,12 @@ void GraphicsGroup::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event)
 
   if (bbox.contains(item_pos))
   {
+    QWidget *parent = nullptr;
+    if (this->scene() && !this->scene()->views().isEmpty())
+      parent = this->scene()->views().first()->window();
+
     bool    ok;
-    QString new_caption = QInputDialog::getText(nullptr,
+    QString new_caption = QInputDialog::getText(parent,
                                                 "Edit Caption",
                                                 "Enter new caption:",
                                                 QLineEdit::Normal,
@@ -293,6 +302,7 @@ void GraphicsGroup::mousePressEvent(QGraphicsSceneMouseEvent *event)
     {
       this->resizing = true;
       this->resize_start_pos = event->pos();
+      this->resize_origin_rect = this->rect();
     }
     else
     {
@@ -300,8 +310,6 @@ void GraphicsGroup::mousePressEvent(QGraphicsSceneMouseEvent *event)
       this->dragging = true;
       this->drag_start_pos = event->scenePos();
 
-      QRectF bbox = this->rect();
-      bbox.moveTo(this->scenePos());
       this->update_selected_items();
     }
   }
@@ -311,64 +319,62 @@ void GraphicsGroup::mousePressEvent(QGraphicsSceneMouseEvent *event)
 
 void GraphicsGroup::mouseMoveEvent(QGraphicsSceneMouseEvent *event)
 {
-  if (resizing)
+  if (this->resizing)
   {
-    // Resize the rectangle based on the corner being resized
-    QRectF  new_rect = this->rect();
-    QPointF delta = event->pos() - this->resize_start_pos;
+    // Resize from the press-time rect and clamp to prevent inverted dimensions
+    const qreal min_size = 2. * this->resize_handle_size;
+    QRectF      new_rect = this->resize_origin_rect;
+    QPointF     delta = event->pos() - this->resize_start_pos;
 
     switch (this->current_corner)
     {
     case Corner::TOP_LEFT:
-      new_rect.setTopLeft(new_rect.topLeft() + delta);
+      new_rect.setLeft(std::min(new_rect.left() + delta.x(), new_rect.right() - min_size));
+      new_rect.setTop(std::min(new_rect.top() + delta.y(), new_rect.bottom() - min_size));
       break;
     case Corner::TOP_RIGHT:
-      new_rect.setTopRight(new_rect.topRight() + delta);
+      new_rect.setRight(std::max(new_rect.right() + delta.x(), new_rect.left() + min_size));
+      new_rect.setTop(std::min(new_rect.top() + delta.y(), new_rect.bottom() - min_size));
       break;
     case Corner::BOTTOM_LEFT:
-      new_rect.setBottomLeft(new_rect.bottomLeft() + delta);
+      new_rect.setLeft(std::min(new_rect.left() + delta.x(), new_rect.right() - min_size));
+      new_rect.setBottom(
+          std::max(new_rect.bottom() + delta.y(), new_rect.top() + min_size));
       break;
     case Corner::BOTTOM_RIGHT:
-      new_rect.setBottomRight(new_rect.bottomRight() + delta);
+      new_rect.setRight(std::max(new_rect.right() + delta.x(), new_rect.left() + min_size));
+      new_rect.setBottom(
+          std::max(new_rect.bottom() + delta.y(), new_rect.top() + min_size));
       break;
     default:
       break;
     }
 
     this->setRect(new_rect);
-    this->resize_start_pos = event->pos();
     this->update_selected_items();
-
     this->update_caption_position();
     return;
   }
-  else if (dragging)
+  else if (this->dragging)
   {
-    // move the rectangle and items inside it
+    // move the rectangle and items inside it (nodes update their own incident links)
     QPointF delta = event->scenePos() - this->drag_start_pos;
 
-    // move the nodes first
     for (QGraphicsItem *item : this->selected_items)
     {
-      GraphicsNode  *p_node = dynamic_cast<GraphicsNode *>(item);
-      GraphicsGroup *p_group = dynamic_cast<GraphicsGroup *>(item);
-
-      if (p_node || p_group)
+      if (dynamic_cast<GraphicsNode *>(item) || dynamic_cast<GraphicsGroup *>(item) ||
+          dynamic_cast<GraphicsComment *>(item))
+      {
         item->moveBy(delta.x(), delta.y());
+      }
     }
 
-    // then make the links follow (all of them)
-    for (QGraphicsItem *item : this->scene()->items())
-    {
-      if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-        p_link->update_path();
-    }
-
-    // move the rectangle itself
-    this->setPos(pos() + delta);
+    // move the rectangle itself and return so ItemIsMovable does not double-move items
+    this->setPos(this->pos() + delta);
     this->drag_start_pos = event->scenePos();
 
     this->update_caption_position();
+    return;
   }
 
   QGraphicsRectItem::mouseMoveEvent(event);
@@ -378,6 +384,7 @@ void GraphicsGroup::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
 {
   this->resizing = false;
   this->dragging = false;
+  this->selected_items.clear();
   this->rearrange_z_order_by_size();
   QGraphicsRectItem::mouseReleaseEvent(event);
 }
