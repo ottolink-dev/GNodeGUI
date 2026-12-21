@@ -457,6 +457,12 @@ void GraphViewer::clear()
 
   for (QGraphicsItem *item : this->scene()->items())
   {
+    // child items are owned and deleted by their parent item (e.g.
+    // GraphicsNode::proxy_widget); deleting them independently leaves dangling
+    // pointers and causes double-frees during teardown
+    if (item->parentItem())
+      continue;
+
     item->setSelected(false);
     this->scene()->removeItem(item);
 
