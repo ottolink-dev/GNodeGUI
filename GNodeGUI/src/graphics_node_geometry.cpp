@@ -29,11 +29,11 @@ GraphicsNodeGeometry::GraphicsNodeGeometry(NodeProxy *p_node_proxy,
   QFont        font;
   QFontMetrics fm(font);
 
-  // in this order: caption width feeds node_width so body/header/ports match full_width
+  // in this order...
   this->compute_base_metrics(fm);
   this->footer_height = footer ? this->line_height : 0.f;
-  this->compute_caption(fm, *p_node_proxy);
   this->compute_node_width(widget_size);
+  this->compute_caption(fm, *p_node_proxy);
   this->compute_comment_height(fm, p_node_proxy->get_comment());
   this->compute_full_dimensions(widget_size, *p_node_proxy);
   this->compute_body_and_header();
@@ -117,7 +117,13 @@ void GraphicsNodeGeometry::compute_comment_height(const QFontMetrics &fm,
 void GraphicsNodeGeometry::compute_full_dimensions(const QSizeF    &widget_size,
                                                    const NodeProxy &node_proxy)
 {
-  this->full_width = static_cast<int>(std::ceil(this->node_width + 2.f * this->margin));
+  float min_width_caption = static_cast<float>(this->caption_size.width()) +
+                            2.f * GN_STYLE->node.padding;
+  if (!this->caption_icon_rect.isEmpty())
+    min_width_caption += static_cast<float>(this->caption_pos.x() -
+                                            this->caption_icon_rect.left());
+  this->full_width = static_cast<int>(
+      std::ceil(std::max(min_width_caption, this->node_width) + 2.f * this->margin));
 
   this->full_height = static_cast<int>(std::ceil(
       this->line_height * (0.5f + node_proxy.get_nports()) + this->header_gap +
@@ -132,16 +138,10 @@ void GraphicsNodeGeometry::compute_full_dimensions(const QSizeF    &widget_size,
 
 void GraphicsNodeGeometry::compute_node_width(const QSizeF &widget_size)
 {
-  float min_from_caption = static_cast<float>(this->caption_size.width()) +
-                           2.f * GN_STYLE->node.padding;
-  if (!this->caption_icon_rect.isEmpty())
-    min_from_caption += static_cast<float>(this->caption_pos.x() -
-                                           this->caption_icon_rect.left());
-
   const float min_from_widget = static_cast<float>(widget_size.width()) +
                                 2.f * GN_STYLE->node.padding_widget_width;
 
-  this->node_width = std::max({GN_STYLE->node.width, min_from_widget, min_from_caption});
+  this->node_width = std::max(GN_STYLE->node.width, min_from_widget);
 }
 
 void GraphicsNodeGeometry::compute_ports(const QFontMetrics &fm,
