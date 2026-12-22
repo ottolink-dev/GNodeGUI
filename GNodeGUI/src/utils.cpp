@@ -7,13 +7,9 @@
 
 #include <QGraphicsItem>
 #include <QGraphicsScene>
-#include <QObject>
 #include <QRectF>
-#include <QTimer>
 
-#include "gnodegui/graphics_link.hpp"
-#include "gnodegui/graphics_node.hpp"
-#include "gnodegui/logger.hpp"
+#include "gnodegui/utils.hpp"
 
 namespace gngui
 {

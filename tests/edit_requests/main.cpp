@@ -3,76 +3,26 @@
 #include <QSignalSpy>
 #include <QtTest>
 
+#include "common/test_proxies.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/style.hpp"
 
 using gngui::LinkEndpoints;
+using gngui_test::DynamicProxy;
+using gngui_test::SimpleProxy;
 
 namespace
 {
-class TestNode : public gngui::NodeProxy
-{
-public:
-  std::string get_id() const override { return id; }
-  void        set_id(const std::string &value) override { id = value; }
-  std::string get_caption() const override { return "Test"; }
-  std::string get_category() const override { return "Test"; }
-  std::string get_tool_tip_text() const override { return {}; }
-  int         get_nports() const override { return 2; }
-  std::string get_port_caption(int port) const override { return port ? "out" : "in"; }
-  gngui::PortType get_port_type(int port) const override
-  {
-    return port ? gngui::PortType::OUT : gngui::PortType::IN;
-  }
-  std::string get_data_type(int) const override { return "float"; }
-  void       *get_data_ref(int) const override { return nullptr; }
-
-private:
-  std::string id;
-};
-
-struct PortDef
-{
-  std::string     caption;
-  gngui::PortType type;
-};
-
-class DynamicTestNode : public gngui::NodeProxy
-{
-public:
-  std::string get_id() const override { return id; }
-  void        set_id(const std::string &value) override { id = value; }
-  std::string get_caption() const override { return "DynamicTest"; }
-  std::string get_category() const override { return "Test"; }
-  std::string get_tool_tip_text() const override { return {}; }
-  int         get_nports() const override { return static_cast<int>(ports.size()); }
-  std::string get_port_caption(int port) const override { return ports[port].caption; }
-  gngui::PortType get_port_type(int port) const override { return ports[port].type; }
-  std::string     get_data_type(int) const override { return "float"; }
-  void           *get_data_ref(int) const override { return nullptr; }
-
-  void set_ports(const std::vector<PortDef> &new_ports)
-  {
-    ports = new_ports;
-    Q_EMIT ports_changed();
-  }
-
-  std::vector<PortDef> ports;
-
-private:
-  std::string id;
-};
 
 class TestViewer : public gngui::GraphViewer
 {
 public:
   TestViewer()
   {
-    this->scene()->setParent(this);
     int x = 0;
     for (const auto &id : {"a", "b", "c"})
     {
-      auto *proxy = new TestNode;
+      auto *proxy = new SimpleProxy("Test", id);
       proxy->setParent(this);
       this->add_node(proxy, QPointF(x, 0), id);
       x += 400;
@@ -382,14 +332,16 @@ private Q_SLOTS:
   void dynamic_ports_reconciliation()
   {
     gngui::GraphViewer viewer;
-    auto              *proxy_a = new DynamicTestNode;
+    auto              *proxy_a = new DynamicProxy;
     proxy_a->setParent(&viewer);
-    proxy_a->ports = {{"out0", gngui::PortType::OUT}, {"out1", gngui::PortType::OUT}};
+    proxy_a->ports = {{"out0", gngui::PortType::Output},
+                      {"out1", gngui::PortType::Output}};
     viewer.add_node(proxy_a, QPointF(0, 0), "dyn_a");
 
-    auto *proxy_b = new DynamicTestNode;
+    auto *proxy_b = new DynamicProxy;
     proxy_b->setParent(&viewer);
-    proxy_b->ports = {{"in0", gngui::PortType::IN}, {"in1", gngui::PortType::IN}};
+    proxy_b->ports = {{"in0", gngui::PortType::Input},
+                      {"in1", gngui::PortType::Input}};
     viewer.add_node(proxy_b, QPointF(300, 0), "dyn_b");
 
     viewer.add_link("dyn_a", "out0", "dyn_b", "in0");
@@ -400,9 +352,9 @@ private Q_SLOTS:
     auto *node_b = viewer.get_graphics_node_by_id("dyn_b");
 
     // Prepend a new output to proxy_a -> out0 and out1 indices shift by +1
-    proxy_a->set_ports({{"new_out", gngui::PortType::OUT},
-                        {"out0", gngui::PortType::OUT},
-                        {"out1", gngui::PortType::OUT}});
+    proxy_a->set_ports({{"new_out", gngui::PortType::Output},
+                        {"out0", gngui::PortType::Output},
+                        {"out1", gngui::PortType::Output}});
 
     QCOMPARE(node_a->get_nports(), 3);
     QCOMPARE(node_a->get_port_index("out0"), 1);
@@ -413,24 +365,66 @@ private Q_SLOTS:
     for (auto *link : viewer.get_links())
     {
       if (link->get_port_in_index() == 0)
-      {
         QCOMPARE(link->get_port_out_index(), 1);
-      }
       else if (link->get_port_in_index() == 1)
-      {
         QCOMPARE(link->get_port_out_index(), 2);
-      }
     }
 
-    // Now remove "in0" on proxy_b -> connection to in0 must be deleted cleanly
-    proxy_b->set_ports({{"in1", gngui::PortType::IN}});
+    // Remove "in0" on proxy_b -> link to in0 is deleted and surviving link to in1
+    // shifts to index 0 WITHOUT having its occupied slot clobbered by ~GraphicsLink
+    proxy_b->set_ports({{"in1", gngui::PortType::Input}});
 
     QCOMPARE(node_b->get_nports(), 1);
     QCOMPARE(viewer.get_links().size(), size_t(1));
+    QVERIFY(!node_b->is_port_available(0));
 
     auto *surviving_link = viewer.get_links().front();
     QCOMPARE(surviving_link->get_port_out_index(), 2);
     QCOMPARE(surviving_link->get_port_in_index(), 0);
+  }
+
+  void dynamic_ports_swap_clears_stale_connected_slots()
+  {
+    gngui::GraphViewer viewer;
+    auto              *proxy_out = new DynamicProxy;
+    proxy_out->setParent(&viewer);
+    proxy_out->ports = {{"out0", gngui::PortType::Output}};
+    viewer.add_node(proxy_out, QPointF(0, 0), "src");
+
+    auto *proxy_in = new DynamicProxy;
+    proxy_in->setParent(&viewer);
+    proxy_in->ports = {{"in0", gngui::PortType::Input},
+                       {"in1", gngui::PortType::Input}};
+    viewer.add_node(proxy_in, QPointF(300, 0), "dst");
+
+    viewer.add_link("src", "out0", "dst", "in0");
+    auto *dst = viewer.get_graphics_node_by_id("dst");
+    QVERIFY(!dst->is_port_available(0));
+    QVERIFY(dst->is_port_available(1));
+
+    // Swap in0 and in1 -> in1 (now index 0) must be free, in0 (now index 1) occupied
+    proxy_in->set_ports({{"in1", gngui::PortType::Input},
+                         {"in0", gngui::PortType::Input}});
+    QVERIFY(dst->is_port_available(0));
+    QVERIFY(!dst->is_port_available(1));
+  }
+
+  void clear_during_active_drag_does_not_dangle()
+  {
+    TestViewer viewer;
+    auto      *source = viewer.get_graphics_node_by_id("a");
+    source->connection_started(source, 1);
+
+    viewer.clear();
+    // Next mouse move must not dereference deleted temp_link
+    QMouseEvent move_event(QEvent::MouseMove,
+                           QPointF(100, 100),
+                           QPointF(100, 100),
+                           Qt::NoButton,
+                           Qt::LeftButton,
+                           Qt::NoModifier);
+    QApplication::sendEvent(&viewer, &move_event);
+    QVERIFY(viewer.get_links().empty());
   }
 };
 

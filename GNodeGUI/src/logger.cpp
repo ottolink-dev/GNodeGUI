@@ -6,17 +6,16 @@
 namespace gngui
 {
 
-// Initialize the static member
-std::shared_ptr<spdlog::logger> Logger::instance = nullptr;
-
 std::shared_ptr<spdlog::logger> &Logger::log()
 {
-  if (!instance)
+  static std::shared_ptr<spdlog::logger> instance = []()
   {
-    instance = spdlog::stdout_color_mt("console_gnodegui");
-    instance->set_pattern("[gngui-] [%H:%M:%S] [%^---%L---%$] %v");
-    instance->set_level(spdlog::level::trace);
-  }
+    auto logger = spdlog::stdout_color_mt("console_gnodegui");
+    logger->set_pattern("[gngui-] [%H:%M:%S] [%^---%L---%$] %v");
+    logger->set_level(spdlog::level::info);
+    return logger;
+  }();
+
   return instance;
 }
 

@@ -208,11 +208,9 @@ void NodePickerPopup::paintEvent(QPaintEvent *)
   p.setRenderHint(QPainter::Antialiasing, true);
   p.setOpacity(t);
 
-  // the card comes in from the side it opens to, in whole pixels so the text
-  // stays crisp
+  // the card comes in from above, in whole pixels so the text stays crisp
   const QRectF card = this->card_rect();
-  const qreal  dy = std::round((this->opens_above ? 1. : -1.) * style.appear_travel *
-                              (1. - t));
+  const qreal  dy = std::round(-style.appear_travel * (1. - t));
   p.translate(0., dy);
 
   // shadow: stacked rounded rects, outermost first
@@ -829,26 +827,7 @@ void NodePickerPopup::place_at_anchor(bool initial)
 
   // x, y: the card's top left corner on screen
   int x = initial ? this->anchor.x() : this->x() + this->margin_side;
-  int y = 0;
-
-  if (initial)
-  {
-    // below the pointer, or above it when it does not fit below
-    y = this->anchor.y();
-    this->opens_above = false;
-    if (y + card_h > avail.bottom() + 1 && this->anchor.y() - card_h >= avail.top())
-    {
-      y = this->anchor.y() - card_h;
-      this->opens_above = true;
-    }
-  }
-  else
-  {
-    // keep the edge on the pointer still while the height follows the list
-    const int top = this->y() + this->margin_top;
-    const int bottom = top + this->height() - this->margin_top - this->margin_bottom;
-    y = this->opens_above ? bottom - card_h : top;
-  }
+  int y = initial ? this->anchor.y() : this->y() + this->margin_top;
 
   x = std::clamp(x, avail.left(), std::max(avail.left(), avail.right() + 1 - card_w));
   y = std::clamp(y, avail.top(), std::max(avail.top(), avail.bottom() + 1 - card_h));

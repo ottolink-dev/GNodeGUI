@@ -2,40 +2,33 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 
-#include <QCoreApplication>
+#include <QCursor>
+#include <QEventLoop>
 #include <QKeyEvent>
-#include <QLineEdit>
-#include <QMenu>
 #include <QMimeData>
+#include <QNativeGestureEvent>
+#include <QPointer>
+#include <QPointingDevice>
+#include <QScopeGuard>
+#include <QScrollBar>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
-#include <QWidgetAction>
 
+#include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_comment.hpp"
 #include "gnodegui/graphics_group.hpp"
 #include "gnodegui/icon_button.hpp"
 #include "gnodegui/logger.hpp"
+#include "gnodegui/node_picker_popup.hpp"
 #include "gnodegui/style.hpp"
+#include "gnodegui/toolbar_icons.hpp"
 #include "gnodegui/utils.hpp"
-
-#include "gnodegui/icons/clear_all_icon.hpp"
-#include "gnodegui/icons/dots_icon.hpp"
-#include "gnodegui/icons/fit_content_icon.hpp"
-#include "gnodegui/icons/group_icon.hpp"
-#include "gnodegui/icons/import_icon.hpp"
-#include "gnodegui/icons/link_type_icon.hpp"
-#include "gnodegui/icons/load_icon.hpp"
-#include "gnodegui/icons/new_icon.hpp"
-#include "gnodegui/icons/reload_icon.hpp"
-#include "gnodegui/icons/save_icon.hpp"
-#include "gnodegui/icons/screenshot_icon.hpp"
-#include "gnodegui/icons/select_all_icon.hpp"
-#include "gnodegui/icons/viewport_icon.hpp"
 
 #define MAX_SIZE 40000
 
@@ -44,6 +37,7 @@ namespace gngui
 
 namespace
 {
+
 LinkEndpoints endpoints(GraphicsLink *link)
 {
   return {link->get_node_out()->get_id(),
@@ -51,6 +45,26 @@ LinkEndpoints endpoints(GraphicsLink *link)
           link->get_node_in()->get_id(),
           link->get_node_in()->get_port_id(link->get_port_in_index())};
 }
+
+std::string escape_dot_string(const std::string &input)
+{
+  std::string out;
+  out.reserve(input.size());
+  for (char c : input)
+  {
+    if (c == '\\' || c == '"')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
+bool is_valid_link_type(int value)
+{
+  return value >= static_cast<int>(LinkType::BROKEN_LINE) &&
+         value <= static_cast<int>(LinkType::JAGGED);
+}
+
 } // namespace
 
 GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent), id(id)
@@ -63,8 +77,10 @@ GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent
   this->setDragMode(QGraphicsView::NoDrag);
   this->setFocusPolicy(Qt::StrongFocus);
   this->setAcceptDrops(true);
+  // one rect: links clipped to the default's many small ones are slow to draw
+  this->setViewportUpdateMode(QGraphicsView::BoundingRectViewportUpdate);
 
-  this->setScene(new QGraphicsScene());
+  this->setScene(new QGraphicsScene(this));
   this->scene()->setSceneRect(-MAX_SIZE, -MAX_SIZE, (MAX_SIZE * 2), (MAX_SIZE * 2));
 
   // the compute time of the nodes being computed runs on screen
@@ -90,8 +106,47 @@ GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent
 
   this->setBackgroundBrush(QBrush(GN_STYLE->viewer.color_bg));
 
+  // wheel zoom glides in log-scale so its speed looks even at any zoom
+  this->zoom_glide.setEasingCurve(QEasingCurve::OutCubic);
+  this->connect(&this->zoom_glide,
+                &QVariantAnimation::valueChanged,
+                this,
+                [this](const QVariant &value)
+                { this->zoom_step(std::exp(value.toReal())); });
+  this->connect(&this->zoom_glide,
+                &QVariantAnimation::finished,
+                this,
+                [this]() { this->zoom_goal = 0.; });
+
+  // zoom to content glides scale (in log-scale) and center together
+  this->fit_glide.setEasingCurve(QEasingCurve::OutCubic);
+  this->connect(&this->fit_glide,
+                &QVariantAnimation::valueChanged,
+                this,
+                [this](const QVariant &value)
+                {
+                  const qreal t = value.toReal();
+                  const qreal target = std::exp(
+                      this->fit_start_log_scale +
+                      (this->fit_end_log_scale - this->fit_start_log_scale) * t);
+                  const QPointF center = this->fit_start_center +
+                                         (this->fit_end_center - this->fit_start_center) *
+                                             t;
+                  const qreal current = this->transform().m11();
+                  if (current > 0. && target > 0.)
+                    this->scale(target / current, target / current);
+                  this->centerOn(center);
+                });
+
   if (GN_STYLE->viewer.add_toolbar)
     this->add_toolbar(GN_STYLE->viewer.toolbar_window_pos);
+}
+
+GraphViewer::~GraphViewer()
+{
+  this->stop_view_animations();
+  this->compute_time_ticker.stop();
+  this->clear();
 }
 
 void GraphViewer::add_group()
@@ -117,25 +172,22 @@ void GraphViewer::add_group()
 
 void GraphViewer::add_item(QGraphicsItem *item, QPointF scene_pos)
 {
+  if (!item || !this->scene())
+    return;
+
   item->setPos(scene_pos);
   this->scene()->addItem(item);
-
-  // if this item is GraphicsNode, install the required event filter
-  if (GraphicsNode *node = dynamic_cast<GraphicsNode *>(item))
-    for (QGraphicsItem *other_item : this->scene()->items())
-      if (GraphicsNode *other_node = dynamic_cast<GraphicsNode *>(other_item))
-        if (node != other_node)
-        {
-          node->installSceneEventFilter(other_node);
-          other_node->installSceneEventFilter(node);
-        }
 }
 
-void GraphViewer::add_link(const std::string &id_out,
-                           const std::string &port_id_out,
-                           const std::string &to_in,
-                           const std::string &port_id_in)
+void GraphViewer::add_link(const std::string      &id_out,
+                           const std::string      &port_id_out,
+                           const std::string      &to_in,
+                           const std::string      &port_id_in,
+                           std::optional<LinkType> link_type)
 {
+  if (!this->scene())
+    return;
+
   GraphicsNode *from_node = this->get_graphics_node_by_id(id_out);
   GraphicsNode *to_node = this->get_graphics_node_by_id(to_in);
 
@@ -157,9 +209,10 @@ void GraphViewer::add_link(const std::string &id_out,
       return;
     }
 
-    QColor color = get_color_from_data_type(from_node->get_data_type(port_from_index));
+    QColor         color = get_color_from_data_type(from_node->get_data_type(port_from_index));
+    const LinkType resolved_type = link_type.value_or(this->current_link_type);
 
-    GraphicsLink *p_new_link = new GraphicsLink(color, this->current_link_type);
+    GraphicsLink *p_new_link = new GraphicsLink(color, resolved_type);
 
     p_new_link->set_pen_style(Qt::SolidLine);
     p_new_link->set_endnodes(from_node, port_from_index, to_node, port_to_index);
@@ -174,7 +227,7 @@ void GraphViewer::add_link(const std::string &id_out,
   else
   {
     Logger::log()->error(
-        "GraphViewer::json_from, nodes instance cannot be found, IDs: {} and/or {}",
+        "GraphViewer::add_link, node instance cannot be found, IDs: {} and/or {}",
         id_out,
         to_in);
   }
@@ -184,42 +237,70 @@ std::string GraphViewer::add_node(NodeProxy         *p_node_proxy,
                                   QPointF            scene_pos,
                                   const std::string &node_id)
 {
+  if (!p_node_proxy)
+  {
+    Logger::log()->error("GraphViewer::add_node: p_node_proxy is nullptr");
+    return {};
+  }
+
   GraphicsNode *p_node = new GraphicsNode(p_node_proxy);
   this->add_item(p_node, scene_pos);
 
-  p_node->right_clicked = [this](const std::string &port_index, QPointF scene_pos)
-  { this->on_node_right_clicked(port_index, scene_pos); };
+  p_node->right_clicked = [this](const std::string &clicked_node_id, QPointF pos)
+  { this->on_node_right_clicked(clicked_node_id, pos); };
+
+  p_node->double_clicked = [this](const std::string &clicked_node_id)
+  { Q_EMIT this->node_double_clicked(clicked_node_id); };
 
   p_node->connection_started = [this](GraphicsNode *from, int port_index)
   { this->on_connection_started(from, port_index); };
+
+  p_node->persistent_connection_started = [this](GraphicsNode *from, int port_index)
+  { this->on_persistent_connection_started(from, port_index); };
+
+  p_node->connection_detached = [this](GraphicsLink *p_link)
+  {
+    if (p_link && p_link->get_node_out() && p_link->get_node_in())
+      this->request_deletion({}, {endpoints(p_link)});
+  };
 
   p_node->connection_finished =
       [this](GraphicsNode *from, int port_from_index, GraphicsNode *to, int port_to_index)
   { this->on_connection_finished(from, port_from_index, to, port_to_index); };
 
   p_node->connection_dropped =
-      [this](GraphicsNode *from, int port_index, QPointF scene_pos)
-  { this->on_connection_dropped(from, port_index, scene_pos); };
+      [this](GraphicsNode *from, int port_index, QPointF pos)
+  { this->on_connection_dropped(from, port_index, pos); };
 
-  p_node->selected = [this](const std::string &node_id)
+  p_node->selected = [this](const std::string &selected_node_id)
   {
     if (this->is_selecting_all)
       return;
-    Q_EMIT this->node_selected(node_id);
+    Q_EMIT this->node_selected(selected_node_id);
     Q_EMIT this->selection_has_changed();
   };
 
-  p_node->deselected = [this](const std::string &node_id)
+  p_node->deselected = [this](const std::string &deselected_node_id)
   {
-    Q_EMIT this->node_deselected(node_id);
+    Q_EMIT this->node_deselected(deselected_node_id);
     Q_EMIT this->selection_has_changed();
   };
+
+  p_node->on_hover_enter = [this, p_node]()
+  { Q_EMIT this->node_hovered(p_node->get_id()); };
+
+  p_node->on_hover_leave = [this, p_node]()
+  { Q_EMIT this->node_unhovered(p_node->get_id()); };
 
   // if nothing provided, generate a unique id based on the object address
   std::string nid = node_id.empty() ? std::to_string(reinterpret_cast<uintptr_t>(p_node))
                                     : node_id;
 
+  if (this->nodes_by_id.contains(nid))
+    Logger::log()->warn("GraphViewer::add_node: duplicate node id '{}'", nid);
+
   p_node_proxy->set_id(nid);
+  this->nodes_by_id[nid] = p_node;
   return nid;
 }
 
@@ -249,98 +330,109 @@ void GraphViewer::add_toolbar(QPoint window_pos)
   layout->setContentsMargins(padding, padding, padding, padding);
   layout->setSpacing(padding);
 
-  auto add_icon_button = [this, layout](AbstractIcon *icon) -> IconButton *
+  auto add_icon_button =
+      [this, layout, width, color, pen_width](ToolbarIconKind kind) -> IconButton *
   {
-    IconButton *button = new IconButton(icon, this->toolbar_widget);
+    auto *button = new IconButton(make_toolbar_icon_glyph(kind, width, color, pen_width),
+                                  this->toolbar_widget);
     layout->addWidget(button);
     return button;
   };
 
   if (GN_STYLE->viewer.add_group)
   {
-    IconButton *group_button = add_icon_button(new GroupIcon(width, color, pen_width));
-    this->connect(group_button, &IconButton::clicked, [this]() { this->add_group(); });
+    IconButton *group_button = add_icon_button(ToolbarIconKind::Group);
+    this->connect(group_button,
+                  &IconButton::clicked,
+                  this,
+                  [this]() { this->add_group(); });
   }
 
-  IconButton *link_type_button = add_icon_button(
-      new LinkTypeIcon(width, color, pen_width));
+  IconButton *link_type_button = add_icon_button(ToolbarIconKind::LinkType);
   this->connect(link_type_button,
                 &IconButton::clicked,
+                this,
                 [this]() { this->toggle_link_type(); });
 
-  IconButton *reload_button = add_icon_button(new ReloadIcon(width, color, pen_width));
+  IconButton *reload_button = add_icon_button(ToolbarIconKind::Reload);
   this->connect(reload_button,
                 &IconButton::clicked,
+                this,
                 [this]() { Q_EMIT this->graph_reload_request(); });
 
-  IconButton *fit_content_button = add_icon_button(
-      new FitContentIcon(width, color, pen_width));
+  IconButton *fit_content_button = add_icon_button(ToolbarIconKind::FitContent);
   this->connect(fit_content_button,
                 &IconButton::clicked,
+                this,
                 [this]() { this->zoom_to_content(); });
 
-  IconButton *screenshot_button = add_icon_button(
-      new ScreenshotIcon(width, color, pen_width));
+  IconButton *screenshot_button = add_icon_button(ToolbarIconKind::Screenshot);
   this->connect(screenshot_button,
                 &IconButton::clicked,
+                this,
                 [this]() { this->save_screenshot(); });
 
-  IconButton *select_all_button = add_icon_button(
-      new SelectAllIcon(width, color, pen_width));
+  IconButton *select_all_button = add_icon_button(ToolbarIconKind::SelectAll);
   this->connect(select_all_button,
                 &IconButton::clicked,
+                this,
                 [this]() { this->select_all(); });
 
-  IconButton *clear_all_button = add_icon_button(
-      new ClearAllIcon(width, color, pen_width));
+  IconButton *clear_all_button = add_icon_button(ToolbarIconKind::ClearAll);
   this->connect(clear_all_button,
                 &IconButton::clicked,
+                this,
                 [this]() { Q_EMIT this->graph_clear_request(); });
 
   if (GN_STYLE->viewer.add_new_icon)
   {
     layout->addSpacing(2 * padding);
 
-    IconButton *new_button = add_icon_button(new NewIcon(width, color, pen_width));
+    IconButton *new_button = add_icon_button(ToolbarIconKind::New);
     this->connect(new_button,
                   &IconButton::clicked,
+                  this,
                   [this]() { Q_EMIT this->graph_new_request(); });
   }
 
   if (GN_STYLE->viewer.add_load_save_icons)
   {
-    IconButton *load_button = add_icon_button(new LoadIcon(width, color, pen_width));
+    IconButton *load_button = add_icon_button(ToolbarIconKind::Load);
     this->connect(load_button,
                   &IconButton::clicked,
+                  this,
                   [this]() { Q_EMIT this->graph_load_request(); });
 
-    IconButton *save_button = add_icon_button(new SaveIcon(width, color, pen_width));
+    IconButton *save_button = add_icon_button(ToolbarIconKind::Save);
     this->connect(save_button,
                   &IconButton::clicked,
+                  this,
                   [this]() { Q_EMIT this->graph_save_as_request(); });
   }
 
   if (GN_STYLE->viewer.add_import_icon)
   {
-    IconButton *import_button = add_icon_button(new ImportIcon(width, color, pen_width));
+    IconButton *import_button = add_icon_button(ToolbarIconKind::Import);
     this->connect(import_button,
                   &IconButton::clicked,
+                  this,
                   [this]() { Q_EMIT this->graph_import_request(); });
   }
 
-  IconButton *dots_button = add_icon_button(new DotsIcon(width, color, pen_width));
+  IconButton *dots_button = add_icon_button(ToolbarIconKind::Dots);
   this->connect(dots_button,
                 &IconButton::clicked,
+                this,
                 [this]() { Q_EMIT this->graph_settings_request(); });
 
   if (GN_STYLE->viewer.add_viewport_icon)
   {
     layout->addSpacing(2 * padding);
 
-    IconButton *viewport_button = add_icon_button(
-        new ViewportIcon(width, color, pen_width));
+    IconButton *viewport_button = add_icon_button(ToolbarIconKind::Viewport);
     this->connect(viewport_button,
                   &IconButton::clicked,
+                  this,
                   [this]() { Q_EMIT this->viewport_request(); });
   }
 
@@ -352,18 +444,42 @@ void GraphViewer::add_toolbar(QPoint window_pos)
 
 void GraphViewer::clear()
 {
-  std::vector<QGraphicsItem *> items_to_delete = {};
+  this->clear_connection_state();
+  this->computing_node_ids.clear();
+  this->compute_time_ticker.stop();
+  this->nodes_by_id.clear();
+
+  if (!this->scene())
+    return;
+
+  std::vector<QGraphicsItem *> links_to_delete;
+  std::vector<QGraphicsItem *> other_items_to_delete;
 
   for (QGraphicsItem *item : this->scene()->items())
   {
+    // child items are owned and deleted by their parent item (e.g.
+    // GraphicsNode::proxy_widget); deleting them independently leaves dangling
+    // pointers and causes double-frees during teardown
+    if (item->parentItem())
+      continue;
+
     item->setSelected(false);
     this->scene()->removeItem(item);
-    items_to_delete.push_back(item);
+
+    if (dynamic_cast<GraphicsLink *>(item))
+      links_to_delete.push_back(item);
+    else
+      other_items_to_delete.push_back(item);
   }
 
-  this->viewport()->update();
+  if (this->viewport())
+    this->viewport()->update();
 
-  for (auto item : items_to_delete)
+  // delete links before nodes for deterministic teardown order
+  for (QGraphicsItem *item : links_to_delete)
+    clean_delete_graphics_item(item);
+
+  for (QGraphicsItem *item : other_items_to_delete)
     clean_delete_graphics_item(item);
 
   Q_EMIT this->selection_has_changed();
@@ -371,7 +487,13 @@ void GraphViewer::clear()
 
 void GraphViewer::contextMenuEvent(QContextMenuEvent *event)
 {
-  // --- skip this if there is an item is under the cursor
+  if (std::exchange(this->suppress_next_context_menu, false))
+  {
+    event->accept();
+    return;
+  }
+
+  // --- skip this if there is an item under the cursor
 
   QGraphicsItem *item = this->itemAt(event->pos());
 
@@ -400,8 +522,8 @@ void GraphViewer::delete_graphics_link(GraphicsLink *p_link,
 
   GraphicsNode *node_out = p_link->get_node_out();
   GraphicsNode *node_in = p_link->get_node_in();
-  int           port_out = p_link->get_port_out_index();
-  int           port_in = p_link->get_port_in_index();
+  const int     port_out = p_link->get_port_out_index();
+  const int     port_in = p_link->get_port_in_index();
 
   const std::string node_out_id = node_out ? node_out->get_id() : "";
   const std::string node_in_id = node_in ? node_in->get_id() : "";
@@ -415,16 +537,11 @@ void GraphViewer::delete_graphics_link(GraphicsLink *p_link,
                        node_in_port_id,
                        link_will_be_replaced ? "T" : "F");
 
-  // Disconnect nodes safely
-  if (node_out)
-    node_out->set_is_port_connected(port_out, nullptr);
-  if (node_in)
-    node_in->set_is_port_connected(port_in, nullptr);
-
-  // Delete the link
+  // detach endpoints cleanly and delete the link
+  p_link->detach_endnodes();
   clean_delete_graphics_item(p_link);
 
-  // Emit signal
+  // emit signal
   if (notify && node_out && node_in)
     Q_EMIT connection_deleted(node_out_id,
                               node_out_port_id,
@@ -441,21 +558,29 @@ void GraphViewer::delete_graphics_node(GraphicsNode *p_node, bool notify)
     return;
   }
 
+  if (this->source_node == p_node)
+    this->clear_connection_state();
+  else if (this->hovered_target_node == p_node)
+    this->hovered_target_node = nullptr;
+
   Logger::log()->trace("GraphicsNode removing, id: {}", p_node->get_id());
 
-  // Remove any connected links
-  QList<QGraphicsItem *> items_copy = scene()->items();
-  for (QGraphicsItem *item : items_copy)
-  {
-    if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-    {
-      if (p_link->get_node_out() == p_node || p_link->get_node_in() == p_node)
-        this->delete_graphics_link(p_link, false, notify);
-    }
-  }
+  // remove any connected links in O(degree)
+  const auto links_copy = p_node->get_attached_links();
+  for (GraphicsLink *p_link : links_copy)
+    this->delete_graphics_link(p_link, false, notify);
 
-  // Delete node
+  // update lookup map and delete node
   const std::string deleted_id = p_node->get_id();
+  if (auto it = this->nodes_by_id.find(deleted_id);
+      it != this->nodes_by_id.end() && it->second == p_node)
+  {
+    this->nodes_by_id.erase(it);
+  }
+  this->computing_node_ids.erase(deleted_id);
+  if (this->computing_node_ids.empty())
+    this->compute_time_ticker.stop();
+
   clean_delete_graphics_item(p_node);
 
   if (notify)
@@ -469,8 +594,9 @@ void GraphViewer::delete_selected_items()
     return;
 
   this->set_enabled(false);
+  const auto reenable = qScopeGuard([this]() { this->set_enabled(true); });
 
-  auto selected_items = scene->selectedItems();
+  const auto selected_items = scene->selectedItems();
 
   std::vector<LinkEndpoints>   links_to_delete;
   std::vector<std::string>     nodes_to_delete;
@@ -479,9 +605,6 @@ void GraphViewer::delete_selected_items()
   // Separate items in a single pass
   for (QGraphicsItem *item : selected_items)
   {
-    if (!scene->items().contains(item))
-      continue;
-
     if (auto p_link = dynamic_cast<GraphicsLink *>(item))
     {
       if (p_link->get_node_out() && p_link->get_node_in())
@@ -501,16 +624,15 @@ void GraphViewer::delete_selected_items()
   if (!nodes_to_delete.empty() || !links_to_delete.empty())
     this->request_deletion(nodes_to_delete, links_to_delete);
 
-  this->set_enabled(true);
-
   Q_EMIT this->selection_has_changed();
 }
 
 void GraphViewer::deselect_all()
 {
-  auto items = scene()->items();
+  if (!this->scene())
+    return;
 
-  for (QGraphicsItem *item : items)
+  for (QGraphicsItem *item : this->scene()->items())
     item->setSelected(false);
 
   Q_EMIT this->selection_has_changed();
@@ -552,125 +674,33 @@ void GraphViewer::dropEvent(QDropEvent *event)
 
 bool GraphViewer::execute_new_node_context_menu()
 {
-  std::unique_ptr<QMenu> menu = std::make_unique<QMenu>(this);
-
   // backup mouse position
-  QPointF mouse_scene_pos = this->get_mouse_scene_pos();
+  const QPointF mouse_scene_pos = this->get_mouse_scene_pos();
 
-  // add filterbox to the context menu
-  QLineEdit *text_box = new QLineEdit(menu.get());
-  text_box->setPlaceholderText(QStringLiteral("Filter or [SPACE]"));
-  text_box->setClearButtonEnabled(true);
+  QPointer<GraphViewer>     self(this);
+  auto                     *picker = new NodePickerPopup(this->node_inventory,
+                                                         QCursor::pos(),
+                                                         this);
+  QPointer<NodePickerPopup> picker_guard(picker);
 
-  QWidgetAction *text_box_action = new QWidgetAction(menu.get());
-  text_box_action->setDefaultWidget(text_box);
+  // not exec(): it is modal, and macOS then drops the clicks outside the popup and
+  // the release of the one that opened it, which leaves the button held for Qt
+  QEventLoop loop;
+  QObject::connect(picker, &QDialog::finished, &loop, &QEventLoop::quit);
+  QObject::connect(picker, &QObject::destroyed, &loop, &QEventLoop::quit);
+  picker->show();
+  loop.exec();
 
-  menu->addAction(text_box_action);
+  if (!self || !picker_guard)
+    return false;
 
-  // sort node types by category (not by types for the treeview)
-  std::vector<std::pair<std::string, std::string>> pairs;
-  pairs.reserve(this->node_inventory.size());
-  for (const auto &entry : this->node_inventory)
-    pairs.push_back(entry);
+  const bool        accepted = picker->result() == QDialog::Accepted;
+  const std::string chosen = picker->get_chosen_node();
+  picker->deleteLater();
 
-  std::sort(pairs.begin(),
-            pairs.end(),
-            [](const std::pair<std::string, std::string> &a,
-               const std::pair<std::string, std::string> &b)
-            {
-              if (a.second == b.second)
-                return a.first < b.first;
-              return a.second < b.second;
-            });
-
-  // to keep track of created submenus
-  std::map<std::string, QMenu *> category_map;
-
-  for (const auto &p : pairs)
+  if (accepted && !chosen.empty())
   {
-    const std::string              &action_name = p.first;
-    const std::vector<std::string> &action_categories = split_string(p.second, '/');
-
-    QMenu *parent_menu = menu.get();
-
-    // traverse the category hierarchy
-    for (const std::string &category : action_categories)
-    {
-      // create submenu if it does not exist or add
-      if (!category_map.contains(category))
-        category_map[category] = parent_menu->addMenu(category.c_str());
-
-      // and set the submenu as the "current" menu
-      parent_menu = category_map.at(category);
-    }
-
-    // eventually add the action at the deepest category level
-    parent_menu->addAction(action_name.c_str());
-  }
-
-  // setup filtering
-  bool submenu_active = true;
-  bool filtering_active = false;
-  QMenu *raw_menu = menu.get();
-
-  this->connect(
-      text_box,
-      &QLineEdit::textEdited,
-      [this, raw_menu, category_map, &submenu_active, &filtering_active](const QString &text)
-      {
-        // rebuild the menu from scratch
-        if (submenu_active)
-        {
-          for (auto &[_, submenu] : category_map)
-            raw_menu->removeAction(submenu->menuAction());
-
-          submenu_active = false;
-        }
-
-        // add everything
-        if (!filtering_active)
-        {
-          for (const auto &[key, _] : this->node_inventory)
-            raw_menu->addAction(QString::fromStdString(key));
-
-          filtering_active = true;
-        }
-
-        // determine who's visible
-        std::map<std::string, bool> is_visible;
-
-        for (const auto &[key, _] : this->node_inventory)
-        {
-          QString    key_qstr = QString::fromStdString(key);
-          const bool match = key_qstr.contains(text, Qt::CaseInsensitive);
-
-          if (text.isEmpty() || text.compare(" ") == 0)
-            is_visible[key] = true;
-          else
-            is_visible[key] = match;
-        }
-
-        // apply visibility
-        for (auto action : raw_menu->actions())
-        {
-          std::string key = action->text().toStdString();
-          if (!key.empty()) // skip text box...
-          {
-            auto it = is_visible.find(key);
-            if (it != is_visible.end())
-              action->setVisible(it->second);
-          }
-        }
-      });
-
-  // make sure the text box gets focus so the user doesn't have to click on it
-  text_box->setFocus();
-
-  QAction *selected_action = menu->exec(QCursor::pos());
-
-  if (selected_action)
-  {
-    Q_EMIT this->new_node_request(selected_action->text().toStdString(), mouse_scene_pos);
+    Q_EMIT this->new_node_request(chosen, mouse_scene_pos);
     return true;
   }
 
@@ -695,19 +725,34 @@ void GraphViewer::export_to_graphviz(const std::string &fname)
   file << "ranksep=0.5;\n";
   file << "node [shape=record];\n";
 
+  if (!this->scene())
+    return;
+
   // Output nodes with their labels
   for (QGraphicsItem *item : this->scene()->items())
     if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
-      file << p_node->get_id() << " [label=\"" << p_node->get_caption() << "("
-           << p_node->get_id() << ")" << "\"];\n";
+    {
+      const std::string escaped_id = escape_dot_string(p_node->get_id());
+      const std::string escaped_caption = escape_dot_string(p_node->get_caption());
+      file << "\"" << escaped_id << "\" [label=\"" << escaped_caption << "(" << escaped_id
+           << ")\"];\n";
+    }
 
   for (QGraphicsItem *item : this->scene()->items())
     if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-      file << "\"" << p_link->get_node_out()->get_id() << "\" -> \""
-           << p_link->get_node_in()->get_id() << "\" [fontsize=8, label=\""
-           << p_link->get_node_out()->get_port_id(p_link->get_port_out_index()) << " - "
-           << p_link->get_node_in()->get_port_id(p_link->get_port_in_index()) << "\"]"
-           << std::endl;
+    {
+      GraphicsNode *node_out = p_link->get_node_out();
+      GraphicsNode *node_in = p_link->get_node_in();
+      if (!node_out || !node_in)
+        continue;
+
+      file << "\"" << escape_dot_string(node_out->get_id()) << "\" -> \""
+           << escape_dot_string(node_in->get_id()) << "\" [fontsize=8, label=\""
+           << escape_dot_string(node_out->get_port_id(p_link->get_port_out_index()))
+           << " - "
+           << escape_dot_string(node_in->get_port_id(p_link->get_port_in_index()))
+           << "\"];\n";
+    }
 
   file << "}\n";
 }
@@ -722,19 +767,15 @@ QPointF GraphViewer::get_center() const
 
 GraphicsNode *GraphViewer::get_graphics_node_by_id(const std::string &node_id)
 {
-  auto items = scene()->items();
-
-  for (QGraphicsItem *item : items)
-    if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
-      if (p_node->get_id() == node_id)
-        return p_node;
+  if (auto it = this->nodes_by_id.find(node_id); it != this->nodes_by_id.end())
+    return it->second;
 
   return nullptr;
 }
 
 QRectF GraphViewer::get_bounding_box() const
 {
-  return this->scene()->itemsBoundingRect();
+  return this->scene() ? this->scene()->itemsBoundingRect() : QRectF();
 }
 
 std::string GraphViewer::get_id() const { return this->id; }
@@ -742,6 +783,8 @@ std::string GraphViewer::get_id() const { return this->id; }
 std::vector<GraphicsLink *> GraphViewer::get_links() const
 {
   std::vector<GraphicsLink *> links;
+  if (!this->scene())
+    return links;
 
   for (QGraphicsItem *item : this->scene()->items())
   {
@@ -764,9 +807,10 @@ std::vector<std::string> GraphViewer::get_selected_node_ids(
     std::vector<QPointF> *p_scene_pos_list)
 {
   std::vector<std::string> ids = {};
-  auto                     items = scene()->items();
+  if (!this->scene())
+    return ids;
 
-  for (QGraphicsItem *item : items)
+  for (QGraphicsItem *item : this->scene()->items())
     if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
       if (p_node->isSelected())
       {
@@ -782,40 +826,59 @@ std::vector<std::string> GraphViewer::get_selected_node_ids(
 
 void GraphViewer::json_from(nlohmann::json json, bool clear_existing_content)
 {
+  if (!json.is_object())
+  {
+    Logger::log()->error("GraphViewer::json_from: expected a JSON object");
+    return;
+  }
+
   // generate graph from json data
   if (clear_existing_content)
   {
     this->clear();
-    this->id = json["id"];
-    this->current_link_type = json["current_link_type"].get<LinkType>();
+
+    if (json.contains("id") && json["id"].is_string())
+      this->id = json["id"].get<std::string>();
+
+    if (json.contains("current_link_type") &&
+        json["current_link_type"].is_number_integer())
+    {
+      const int raw_type = json["current_link_type"].get<int>();
+      if (is_valid_link_type(raw_type))
+        this->current_link_type = static_cast<LinkType>(raw_type);
+      else
+        Logger::log()->warn("GraphViewer::json_from: invalid current_link_type {}",
+                            raw_type);
+    }
   }
 
-  if (!json["groups"].is_null())
+  if (json.contains("groups") && json["groups"].is_array())
   {
-    for (auto &json_group : json["groups"])
+    for (const auto &json_group : json["groups"])
     {
-      GraphicsGroup *p_group = new GraphicsGroup();
+      auto *p_group = new GraphicsGroup();
       this->add_item(p_group);
       p_group->json_from(json_group);
     }
   }
 
-  if (!json["comments"].is_null())
+  if (json.contains("comments") && json["comments"].is_array())
   {
-    for (auto &json_comment : json["comments"])
+    for (const auto &json_comment : json["comments"])
     {
-      GraphicsComment *p_comment = new GraphicsComment();
+      auto *p_comment = new GraphicsComment();
       this->add_item(p_comment);
       p_comment->json_from(json_comment);
     }
   }
 
-  if (!json["nodes"].is_null())
+  if (json.contains("nodes") && json["nodes"].is_array())
   {
-    for (auto &json_node : json["nodes"])
+    for (const auto &json_node : json["nodes"])
     {
       // failsafe
-      if (!json_node.contains("id") || !json_node.contains("scene_position.x") ||
+      if (!json_node.is_object() || !json_node.contains("id") ||
+          !json_node.contains("scene_position.x") ||
           !json_node.contains("scene_position.y"))
       {
         Logger::log()->error(
@@ -833,10 +896,9 @@ void GraphViewer::json_from(nlohmann::json json, bool clear_existing_content)
       }
 
       // load
-      std::string nid = json_node["id"].get<std::string>();
-
-      float x = json_node["scene_position.x"];
-      float y = json_node["scene_position.y"];
+      const std::string nid = json_node["id"].get<std::string>();
+      const float       x = json_node["scene_position.x"].get<float>();
+      const float       y = json_node["scene_position.y"].get<float>();
 
       // nodes are not generated in this class, it is outsourced to the
       // outter headless nodes manager. THERE IS NO NODE FACTORY AVAILABLE
@@ -845,7 +907,8 @@ void GraphViewer::json_from(nlohmann::json json, bool clear_existing_content)
       if (auto *gn = this->get_graphics_node_by_id(nid))
       {
         gn->json_from(json_node);
-        Logger::log()->trace("{}", json_node["caption"].get<std::string>());
+        if (json_node.contains("caption") && json_node["caption"].is_string())
+          Logger::log()->trace("{}", json_node["caption"].get<std::string>());
         Logger::log()->trace("{}", gn->get_nports());
       }
       else
@@ -856,32 +919,41 @@ void GraphViewer::json_from(nlohmann::json json, bool clear_existing_content)
     }
   }
 
-  if (!json["links"].is_null())
+  if (json.contains("links") && json["links"].is_array())
   {
-    for (auto &json_link : json["links"])
+    for (const auto &json_link : json["links"])
     {
       // failsafe
-      if (!json_link.contains("node_out_id") || !json_link.contains("node_in_id") ||
-          !json_link.contains("port_out_id") || !json_link.contains("port_in_id") ||
-          json_link["node_out_id"].is_null() || json_link["node_in_id"].is_null() ||
-          json_link["port_out_id"].is_null() || json_link["port_in_id"].is_null())
+      if (!json_link.is_object() || !json_link.contains("node_out_id") ||
+          !json_link.contains("node_in_id") || !json_link.contains("port_out_id") ||
+          !json_link.contains("port_in_id") || !json_link["node_out_id"].is_string() ||
+          !json_link["node_in_id"].is_string() || !json_link["port_out_id"].is_string() ||
+          !json_link["port_in_id"].is_string())
       {
         Logger::log()->error(
-            "GraphViewer::json_from: Invalid link entry in JSON (missing or null "
+            "GraphViewer::json_from: Invalid link entry in JSON (missing or invalid "
             "fields). Graphic link cannot be created. Entry:\n{}",
             json_link.dump(4));
         continue;
       }
 
       // load
-      std::string node_out_id = json_link.value("node_out_id", "");
-      std::string node_in_id = json_link.value("node_in_id", "");
-      std::string port_out_id = json_link.value("port_out_id", "");
-      std::string port_in_id = json_link.value("port_in_id", "");
+      const std::string node_out_id = json_link["node_out_id"].get<std::string>();
+      const std::string node_in_id = json_link["node_in_id"].get<std::string>();
+      const std::string port_out_id = json_link["port_out_id"].get<std::string>();
+      const std::string port_in_id = json_link["port_in_id"].get<std::string>();
+
+      std::optional<LinkType> link_type;
+      if (json_link.contains("link_type") && json_link["link_type"].is_number_integer())
+      {
+        const int raw_type = json_link["link_type"].get<int>();
+        if (is_valid_link_type(raw_type))
+          link_type = static_cast<LinkType>(raw_type);
+      }
 
       // the graphic links are generated (but the model connections
       // itself are outsourced to the outter headless nodes manager)
-      this->add_link(node_out_id, port_out_id, node_in_id, port_in_id);
+      this->add_link(node_out_id, port_out_id, node_in_id, port_in_id, link_type);
     }
   }
 }
@@ -898,16 +970,19 @@ nlohmann::json GraphViewer::json_to() const
   std::vector<nlohmann::json> json_group_list = {};
   std::vector<nlohmann::json> json_comment_list = {};
 
-  for (QGraphicsItem *item : this->scene()->items())
+  if (this->scene())
   {
-    if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
-      json_node_list.push_back(p_node->json_to());
-    else if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-      json_link_list.push_back(p_link->json_to());
-    else if (GraphicsGroup *p_group = dynamic_cast<GraphicsGroup *>(item))
-      json_group_list.push_back(p_group->json_to());
-    else if (GraphicsComment *p_comment = dynamic_cast<GraphicsComment *>(item))
-      json_comment_list.push_back(p_comment->json_to());
+    for (QGraphicsItem *item : this->scene()->items())
+    {
+      if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
+        json_node_list.push_back(p_node->json_to());
+      else if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
+        json_link_list.push_back(p_link->json_to());
+      else if (GraphicsGroup *p_group = dynamic_cast<GraphicsGroup *>(item))
+        json_group_list.push_back(p_group->json_to());
+      else if (GraphicsComment *p_comment = dynamic_cast<GraphicsComment *>(item))
+        json_comment_list.push_back(p_comment->json_to());
+    }
   }
 
   json["nodes"] = json_node_list;
@@ -920,6 +995,13 @@ nlohmann::json GraphViewer::json_to() const
 
 void GraphViewer::keyPressEvent(QKeyEvent *event)
 {
+  if (event->key() == Qt::Key_Escape && this->is_persistent_connection_active)
+  {
+    this->clear_connection_state();
+    event->accept();
+    return;
+  }
+
   if (event->key() == Qt::Key_Shift)
     this->setDragMode(QGraphicsView::RubberBandDrag);
 
@@ -930,104 +1012,144 @@ void GraphViewer::keyPressEvent(QKeyEvent *event)
     return;
   }
 
+  const Qt::KeyboardModifiers mods = event->modifiers() & ~Qt::KeypadModifier;
+
+  if (mods == (Qt::ControlModifier | Qt::ShiftModifier) && event->key() == Qt::Key_S)
+  {
+    Q_EMIT this->graph_save_as_request();
+    event->accept();
+    return;
+  }
+
+  if (mods == Qt::ControlModifier)
+  {
+    switch (event->key())
+    {
+    case Qt::Key_A:
+      this->select_all();
+      event->accept();
+      return;
+    case Qt::Key_B:
+      this->add_item(new GraphicsComment(), this->get_mouse_scene_pos());
+      event->accept();
+      return;
+    case Qt::Key_C:
+    {
+      std::vector<QPointF>     scene_pos_list;
+      std::vector<std::string> id_list = this->get_selected_node_ids(&scene_pos_list);
+      if (!id_list.empty())
+        Q_EMIT this->nodes_copy_request(id_list, scene_pos_list);
+      event->accept();
+      return;
+    }
+    case Qt::Key_D:
+    {
+      std::vector<QPointF>     scene_pos_list;
+      std::vector<std::string> id_list = this->get_selected_node_ids(&scene_pos_list);
+      if (!id_list.empty())
+        Q_EMIT this->nodes_duplicate_request(id_list, scene_pos_list);
+      event->accept();
+      return;
+    }
+    case Qt::Key_G:
+      if (GN_STYLE->viewer.add_group)
+        this->add_group();
+      event->accept();
+      return;
+    case Qt::Key_I:
+      Q_EMIT this->graph_import_request();
+      event->accept();
+      return;
+    case Qt::Key_L:
+      this->toggle_link_type();
+      event->accept();
+      return;
+    case Qt::Key_O:
+      Q_EMIT this->graph_load_request();
+      event->accept();
+      return;
+    case Qt::Key_P:
+      Q_EMIT this->graph_automatic_node_layout_request();
+      event->accept();
+      return;
+    case Qt::Key_Q:
+      Q_EMIT this->quit_request();
+      event->accept();
+      return;
+    case Qt::Key_S:
+      Q_EMIT this->graph_save_request();
+      event->accept();
+      return;
+    case Qt::Key_V:
+      Q_EMIT this->nodes_paste_request();
+      event->accept();
+      return;
+    default:
+      break;
+    }
+  }
+
   QGraphicsView::keyPressEvent(event);
 }
 
 void GraphViewer::keyReleaseEvent(QKeyEvent *event)
 {
   if (event->key() == Qt::Key_Shift)
-  {
     this->setDragMode(QGraphicsView::NoDrag);
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_A)
-  {
-    this->select_all();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_C)
-  {
-    std::vector<QPointF>     scene_pos_list = {};
-    std::vector<std::string> id_list = this->get_selected_node_ids(&scene_pos_list);
-
-    if (id_list.size())
-      Q_EMIT this->nodes_copy_request(id_list, scene_pos_list);
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_D)
-  {
-    std::vector<QPointF>     scene_pos_list = {};
-    std::vector<std::string> id_list = this->get_selected_node_ids(&scene_pos_list);
-
-    if (id_list.size())
-      Q_EMIT this->nodes_duplicate_request(id_list, scene_pos_list);
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_B)
-  {
-    this->add_item(new GraphicsComment(), this->get_mouse_scene_pos());
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_G)
-  {
-    if (GN_STYLE->viewer.add_group)
-      this->add_group();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_L)
-  {
-    this->toggle_link_type();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_I)
-  {
-    Q_EMIT this->graph_import_request();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_O)
-  {
-    Q_EMIT this->graph_load_request();
-  }
-  else if (event->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier) &&
-           event->key() == Qt::Key_S)
-  {
-    Q_EMIT this->graph_save_as_request();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_P)
-  {
-    Q_EMIT this->graph_automatic_node_layout_request();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_Q)
-  {
-    Q_EMIT this->quit_request();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_S)
-  {
-    Q_EMIT this->graph_save_request();
-  }
-  else if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_V)
-  {
-    Q_EMIT this->nodes_paste_request();
-  }
 
   QGraphicsView::keyReleaseEvent(event);
 }
 
 void GraphViewer::mouseMoveEvent(QMouseEvent *event)
 {
-  // temporary link follows the mouse
+  // temporary link follows the mouse and updates compatible target port hover
   if (this->temp_link)
-  {
-    // Update the end of the temporary cubic spline to follow the mouse
-    QPointF end_pos = this->mapToScene(event->pos());
-    this->temp_link->set_endpoints(this->temp_link->path().pointAtPercent(0), end_pos);
-    this->temp_link->update_path();
-  }
+    this->update_connection_drag(this->mapToScene(event->pos()));
 
   QGraphicsView::mouseMoveEvent(event);
 }
 
 void GraphViewer::mousePressEvent(QMouseEvent *event)
 {
+  // a click or a pan takes over from a glide still under way
+  this->stop_view_animations();
+
+  if (this->is_persistent_connection_active)
+  {
+    if (event->button() == Qt::RightButton)
+    {
+      this->clear_connection_state();
+      event->accept();
+      return;
+    }
+
+    if (event->button() == Qt::LeftButton)
+    {
+      QGraphicsItem *item = this->itemAt(event->pos());
+
+      if (auto *p_node = dynamic_cast<GraphicsNode *>(item))
+      {
+        const int port_index = p_node->get_hovered_port_index();
+        if (port_index >= 0 && this->source_node)
+        {
+          this->on_connection_finished(this->source_node,
+                                       this->source_port_index,
+                                       p_node,
+                                       port_index);
+          event->accept();
+          return;
+        }
+      }
+    }
+  }
+
   if (event->button() == Qt::RightButton)
   {
     QGraphicsItem *item = this->itemAt(event->pos());
 
     if ((event->modifiers() & Qt::ControlModifier) && item)
     {
-      // Ctrl + Right-Click on a link or a node to remove it
+      // Ctrl + Right-Click on a link, node or comment to remove it
       if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
       {
         if (p_link->get_node_out() && p_link->get_node_in())
@@ -1038,19 +1160,12 @@ void GraphViewer::mousePressEvent(QMouseEvent *event)
       else if (GraphicsComment *p_comment = dynamic_cast<GraphicsComment *>(item))
         clean_delete_graphics_item(p_comment);
 
-      // prevent context menu opening
-      this->setContextMenuPolicy(Qt::NoContextMenu);
-
-      // this is ugly... set context menu back
-      QTimer::singleShot(200,
-                         this,
-                         [this]()
-                         { this->setContextMenuPolicy(Qt::DefaultContextMenu); });
-
+      this->suppress_next_context_menu = true;
       event->accept();
       return;
     }
 
+    this->suppress_next_context_menu = false;
     QToolTip::hideText();
   }
 
@@ -1058,6 +1173,7 @@ void GraphViewer::mousePressEvent(QMouseEvent *event)
   {
     if (event->modifiers() & Qt::ShiftModifier)
     {
+      this->is_rubber_band_selecting = true;
       this->setDragMode(QGraphicsView::RubberBandDrag);
       Q_EMIT this->rubber_band_selection_started();
     }
@@ -1073,7 +1189,8 @@ void GraphViewer::mousePressEvent(QMouseEvent *event)
 void GraphViewer::mouseReleaseEvent(QMouseEvent *event)
 {
   this->setDragMode(QGraphicsView::NoDrag);
-  Q_EMIT this->rubber_band_selection_finished();
+  if (std::exchange(this->is_rubber_band_selecting, false))
+    Q_EMIT this->rubber_band_selection_finished();
   QGraphicsView::mouseReleaseEvent(event);
 }
 
@@ -1103,17 +1220,16 @@ void GraphViewer::on_connection_dropped(GraphicsNode *from,
 {
   if (this->temp_link)
   {
-    // Remove the temporary line
-    clean_delete_graphics_item(this->temp_link);
-    this->temp_link = nullptr;
+    const std::string node_id = from ? from->get_id() : "";
+    const std::string port_id = from ? from->get_port_id(port_index) : "";
+
+    this->clear_connection_state();
 
     Logger::log()->trace("GraphViewer::on_connection_dropped connection_dropped {}:{}",
-                         from->get_id(),
-                         from->get_port_id(port_index));
+                         node_id,
+                         port_id);
 
-    Q_EMIT this->connection_dropped(from->get_id(),
-                                    from->get_port_id(port_index),
-                                    scene_pos);
+    Q_EMIT this->connection_dropped(node_id, port_id, scene_pos);
   }
 }
 
@@ -1122,21 +1238,19 @@ void GraphViewer::on_connection_finished(GraphicsNode *from_node,
                                          GraphicsNode *to_node,
                                          int           port_to_index)
 {
-  if (!this->temp_link)
+  if (!this->temp_link || !from_node || !to_node)
     return;
 
   // End the gesture before handing control to an editor. A rejected request must
   // leave neither a permanent link nor a dangling temporary link in the view.
-  clean_delete_graphics_item(this->temp_link);
-  this->temp_link = nullptr;
-  this->source_node = nullptr;
+  this->clear_connection_state();
 
   const PortType from_type = from_node->get_port_type(port_from_index);
   const PortType to_type = to_node->get_port_type(port_to_index);
   if (from_node == to_node || from_type == to_type)
     return;
 
-  const LinkEndpoints link = from_type == PortType::OUT
+  const LinkEndpoints link = from_type == PortType::Output
                                  ? LinkEndpoints{from_node->get_id(),
                                                  from_node->get_port_id(port_from_index),
                                                  to_node->get_id(),
@@ -1157,8 +1271,9 @@ void GraphViewer::request_connection(const LinkEndpoints &link)
 
   const int port_out = node_out->get_port_index(link.port_out);
   const int port_in = node_in->get_port_index(link.port_in);
-  if (port_out < 0 || port_in < 0 || node_out->get_port_type(port_out) != PortType::OUT ||
-      node_in->get_port_type(port_in) != PortType::IN)
+  if (port_out < 0 || port_in < 0 ||
+      node_out->get_port_type(port_out) != PortType::Output ||
+      node_in->get_port_type(port_in) != PortType::Input)
     return;
 
   // Legacy behavior: replace the occupied INPUT, regardless of drag direction,
@@ -1198,19 +1313,103 @@ void GraphViewer::request_deletion(const std::vector<std::string>   &node_ids,
 
 void GraphViewer::on_connection_started(GraphicsNode *from_node, int port_index)
 {
-  this->source_node = from_node;
+  if (!from_node || !this->scene())
+    return;
 
-  QColor color = get_color_from_data_type(from_node->get_data_type(port_index));
+  const auto &port_rects = from_node->get_geometry().port_rects;
+  if (port_index < 0 || port_index >= static_cast<int>(port_rects.size()))
+    return;
+
+  this->clear_connection_state();
+
+  this->source_node = from_node;
+  this->source_port_index = port_index;
+
+  const std::string data_type = from_node->get_data_type(port_index);
+  for (auto &[_, node] : this->nodes_by_id)
+    if (node)
+      node->set_connecting_data_type(data_type);
+
+  const QColor color = get_color_from_data_type(data_type);
   this->temp_link = new GraphicsLink(color, this->current_link_type);
 
-  QPointF port_pos = from_node->scenePos() +
-                     from_node->get_geometry().port_rects[port_index].center();
-
-  this->temp_link->set_endpoints(port_pos, port_pos);
+  this->temp_link_start = from_node->scenePos() + port_rects[port_index].center();
+  this->temp_link->set_endpoints(this->temp_link_start, this->temp_link_start);
   this->scene()->addItem(this->temp_link);
 
   Q_EMIT this->connection_started(from_node->get_id(),
                                   from_node->get_port_id(port_index));
+}
+
+void GraphViewer::on_persistent_connection_started(GraphicsNode *from_node,
+                                                   int           port_index)
+{
+  this->on_connection_started(from_node, port_index);
+  if (!this->temp_link)
+    return;
+
+  this->is_persistent_connection_active = true;
+  this->temp_link->set_pen_style(Qt::DashLine);
+  this->temp_link->setAcceptedMouseButtons(Qt::NoButton);
+  this->temp_link->setAcceptHoverEvents(false);
+}
+
+void GraphViewer::clear_connection_state()
+{
+  if (this->temp_link)
+  {
+    clean_delete_graphics_item(this->temp_link);
+    this->temp_link = nullptr;
+  }
+
+  if (this->hovered_target_node)
+  {
+    this->hovered_target_node->reset_is_port_hovered();
+    this->hovered_target_node->update();
+    this->hovered_target_node = nullptr;
+  }
+
+  for (auto &[_, node] : this->nodes_by_id)
+    if (node)
+      node->set_connecting_data_type({});
+
+  this->source_node = nullptr;
+  this->source_port_index = -1;
+  this->is_persistent_connection_active = false;
+}
+
+void GraphViewer::update_connection_drag(const QPointF &scene_pos)
+{
+  if (!this->temp_link || !this->scene())
+    return;
+
+  this->temp_link->set_endpoints(this->temp_link_start, scene_pos);
+
+  GraphicsNode *target = nullptr;
+  for (QGraphicsItem *item : this->scene()->items(scene_pos))
+  {
+    if (auto *p_node = dynamic_cast<GraphicsNode *>(item))
+    {
+      if (p_node != this->source_node)
+        target = p_node;
+      break;
+    }
+  }
+
+  if (target != this->hovered_target_node)
+  {
+    if (this->hovered_target_node)
+    {
+      this->hovered_target_node->reset_is_port_hovered();
+      this->hovered_target_node->update();
+    }
+    this->hovered_target_node = target;
+  }
+
+  if (target && this->source_node && this->source_port_index >= 0)
+    target->update_port_hover_for_connection(scene_pos,
+                                             this->source_node,
+                                             this->source_port_index);
 }
 
 void GraphViewer::on_node_reload_request(const std::string &node_id)
@@ -1234,6 +1433,8 @@ void GraphViewer::on_node_right_clicked(const std::string &node_id, QPointF scen
                      this,
                      [this]()
                      {
+                       if (!this->scene())
+                         return;
                        if (QGraphicsItem *grabber = this->scene()->mouseGrabberItem())
                          grabber->ungrabMouse();
                      });
@@ -1314,28 +1515,35 @@ void GraphViewer::remove_link(const std::string &node_out_id,
 
 void GraphViewer::remove_node(const std::string &node_id)
 {
-  auto items = scene()->items();
+  if (!this->scene())
+    return;
 
-  // in 2 steps, do not temper "items" while looping...
-  std::vector<GraphicsNode *> to_remove = {};
+  auto items = this->scene()->items();
+
+  // in 2 steps, do not mutate "items" while looping
+  std::vector<GraphicsNode *> to_remove;
 
   for (QGraphicsItem *item : items)
     if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
       if (p_node->get_id() == node_id)
         to_remove.push_back(p_node);
 
-  for (const auto p_node : to_remove)
+  for (GraphicsNode *p_node : to_remove)
     this->delete_graphics_node(p_node);
 }
 
 void GraphViewer::save_screenshot(const std::string &fname)
 {
-  QPixmap pixMap = this->grab();
-  pixMap.save(fname.c_str());
+  const QPixmap pixmap = this->grab();
+  if (!pixmap.save(QString::fromStdString(fname)))
+    Logger::log()->error("GraphViewer::save_screenshot: failed to save '{}'", fname);
 }
 
 void GraphViewer::select_all()
 {
+  if (!this->scene())
+    return;
+
   // one notification for the whole selection: a node_selected per node would
   // make every viewer switch to (and render) each node in turn
   this->is_selecting_all = true;
@@ -1370,40 +1578,117 @@ void GraphViewer::set_node_inventory(
 
 void GraphViewer::toggle_link_type()
 {
+  this->current_link_type = GraphicsLink::next_link_type(this->current_link_type);
+
+  if (!this->scene())
+    return;
+
   for (QGraphicsItem *item : this->scene()->items())
     if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-      this->current_link_type = p_link->toggle_link_type();
+      p_link->set_link_type(this->current_link_type);
 }
 
 void GraphViewer::unpin_nodes()
 {
+  if (!this->scene())
+    return;
+
   for (QGraphicsItem *item : this->scene()->items())
     if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(item))
       p_node->set_is_node_pinned(false);
+}
+
+void GraphViewer::stop_view_animations()
+{
+  this->zoom_glide.stop();
+  this->zoom_goal = 0.;
+  this->fit_glide.stop();
+}
+
+bool GraphViewer::viewportEvent(QEvent *event)
+{
+  // trackpad pinch (macOS), applied directly around the fingers
+  auto *gesture = dynamic_cast<QNativeGestureEvent *>(event);
+  if (!gesture || gesture->gestureType() != Qt::ZoomNativeGesture)
+    return QGraphicsView::viewportEvent(event);
+
+  this->stop_view_animations();
+  const qreal current = this->transform().m11();
+  this->zoom_anchor = gesture->position().toPoint();
+  this->zoom_step(std::clamp(current * (1. + gesture->value()),
+                             std::min(this->min_zoom(), current),
+                             std::max<qreal>(GN_STYLE->viewer.zoom_max, current)));
+  return true;
+}
+
+// A touchpad scroll comes in phases or from a device Qt knows as a touchpad. A
+// mouse wheel has neither, even when it reports pixel deltas (Linux, high
+// resolution wheels), and zooms with a glide.
+static bool is_touchpad_scroll(const QWheelEvent *event)
+{
+  if (event->phase() != Qt::NoScrollPhase)
+    return true;
+
+  const QPointingDevice *device = event->pointingDevice();
+  return device && device->type() == QInputDevice::DeviceType::TouchPad;
 }
 
 void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
+  const bool touchpad = is_touchpad_scroll(event) && !event->pixelDelta().isNull();
+
+  // touchpad momentum (after the fingers lift) would keep zooming
+  const int delta_y = event->angleDelta().y();
+  if (delta_y == 0 || event->phase() == Qt::ScrollMomentum)
+    return;
+
+  this->fit_glide.stop();
+
+  // 1.2x per wheel notch (120), proportionally less for the small steps of a
+  // touchpad; turns that come in during a glide add up on its goal
+  const qreal factor = std::pow(1.2, qreal(delta_y) / 120.);
+  const qreal current = this->transform().m11();
+  const qreal from = this->zoom_goal > 0. ? this->zoom_goal : current;
+
   // a view already outside the range (e.g. after fitting a tiny graph) may
   // only move back towards it
-  const qreal current = this->transform().m11();
-  qreal       target;
-  if (event->angleDelta().y() > 0)
-    target = std::min(current * 1.2, std::max<qreal>(GN_STYLE->viewer.zoom_max, current));
-  else
-    target = std::max(current / 1.2, std::min(this->min_zoom(), current));
+  const qreal hi = std::max<qreal>(GN_STYLE->viewer.zoom_max, current);
+  const qreal lo = std::min(this->min_zoom(), current);
+  const qreal target = std::clamp(from * factor, lo, hi);
 
   if (target == current)
     return;
 
-  QPointF mouse_scene_pos = this->mapToScene(event->position().toPoint());
-  this->scale(target / current, target / current);
+  this->zoom_anchor = event->position().toPoint();
+  this->zoom_glide.stop();
 
-  // adjust the view to maintain the zoom centered on the mouse position
-  QPointF new_mouse_scene_pos = this->mapToScene(event->position().toPoint());
-  QPointF delta = new_mouse_scene_pos - mouse_scene_pos;
+  // a touchpad streams small steps: follow them, a glide per step stutters
+  if (touchpad || !Fade::is_enabled() || GN_STYLE->motion.zoom_glide_ms <= 0)
+  {
+    this->zoom_goal = 0.;
+    this->zoom_step(target);
+    return;
+  }
+
+  this->zoom_goal = target;
+  this->zoom_glide.setStartValue(std::log(current));
+  this->zoom_glide.setEndValue(std::log(target));
+  this->zoom_glide.setDuration(GN_STYLE->motion.zoom_glide_ms);
+  this->zoom_glide.start();
+}
+
+void GraphViewer::zoom_step(qreal new_scale)
+{
+  const qreal current = this->transform().m11();
+  if (new_scale <= 0. || current <= 0.)
+    return;
+
+  // scale, then bring the scene point that was under the anchor back to it
+  const QPointF before = this->mapToScene(this->zoom_anchor);
+  this->scale(new_scale / current, new_scale / current);
+  const QPointF delta = this->mapToScene(this->zoom_anchor) - before;
   this->translate(delta.x(), delta.y());
 }
 
@@ -1421,19 +1706,63 @@ qreal GraphViewer::min_zoom() const
 
 void GraphViewer::zoom_to_content()
 {
+  // a wheel glide still under way would pull the view away from the fit
+  this->stop_view_animations();
+
   QRectF bbox = this->get_bounding_box();
+  if (bbox.isEmpty())
+    return;
 
   // add a margin
   float margin_x = 0.3f * bbox.width();
   float margin_y = 0.3f * bbox.height();
   bbox.adjust(-margin_x, -margin_y, margin_x, margin_y);
 
-  this->fitInView(bbox, Qt::KeepAspectRatio);
+  const QSizeF view = this->viewport()->size();
 
-  // a graph of one or two nodes would otherwise fill the view
-  const qreal scale = this->transform().m11();
-  if (scale > GN_STYLE->viewer.zoom_max)
-    this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
+  if (!Fade::is_enabled() || GN_STYLE->motion.fit_glide_ms <= 0 || !this->isVisible() ||
+      bbox.isEmpty() || view.width() <= 1. || view.height() <= 1.)
+  {
+    this->fitInView(bbox, Qt::KeepAspectRatio);
+
+    // a graph of one or two nodes would otherwise fill the view
+    const qreal scale = this->transform().m11();
+    if (scale > GN_STYLE->viewer.zoom_max)
+      this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
+    return;
+  }
+
+  // the same end as fitInView (which keeps a 2 px margin), capped at zoom_max
+  const qreal current = this->transform().m11();
+  const qreal fit = std::min((view.width() - 4.) / bbox.width(),
+                             (view.height() - 4.) / bbox.height());
+  const qreal target = std::min<qreal>(GN_STYLE->viewer.zoom_max, fit);
+
+  if (current <= 0. || target <= 0.)
+    return;
+
+  this->fit_start_log_scale = std::log(current);
+  this->fit_end_log_scale = std::log(target);
+  this->fit_start_center = this->mapToScene(this->viewport()->rect().center());
+  this->fit_end_center = bbox.center();
+  this->fit_glide.setStartValue(0.);
+  this->fit_glide.setEndValue(1.);
+  this->fit_glide.setDuration(GN_STYLE->motion.fit_glide_ms);
+  this->fit_glide.start();
+}
+
+void GraphViewer::update_style()
+{
+  this->setBackgroundBrush(QBrush(GN_STYLE->viewer.color_bg));
+
+  for (GraphicsLink *link : this->get_links())
+    link->update_color();
+
+  if (this->scene())
+    this->scene()->update();
+
+  if (this->viewport())
+    this->viewport()->update();
 }
 
 } // namespace gngui

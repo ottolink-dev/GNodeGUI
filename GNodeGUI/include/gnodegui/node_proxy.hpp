@@ -13,17 +13,14 @@
 #include <unordered_map>
 
 #include <QObject>
-#include <QWidget>
-
-#include <string>
 
 namespace gngui
 {
 
-enum PortType
+enum class PortType
 {
-  IN,  ///< Input port type.
-  OUT, ///< Output port type.
+  Input = 0,  ///< Input port type.
+  Output = 1, ///< Output port type.
 };
 
 /**
@@ -65,6 +62,7 @@ public:
   void log_debug();
 
 Q_SIGNALS:
+  void comment_changed();
   void ports_changed();
 };
 
@@ -133,11 +131,22 @@ public:
     return {};
   }
 
+  std::string get_port_id(int port_index) const override
+  {
+    if (auto m = this->model.lock())
+    {
+      if constexpr (requires { m->get_port_id(port_index); })
+        return m->get_port_id(port_index);
+      return m->get_port_caption(port_index);
+    }
+    return {};
+  }
+
   PortType get_port_type(int port_index) const override
   {
     if (auto m = this->model.lock())
       return m->get_port_type(port_index);
-    return PortType::IN; // default fallback
+    return PortType::Input; // default fallback
   }
 
   std::string get_data_type(int port_index) const override

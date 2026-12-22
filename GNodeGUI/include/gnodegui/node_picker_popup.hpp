@@ -44,10 +44,11 @@ QColor category_dot_color(const std::string &top_category, const QColor &fallbac
 
 /**
  * @class NodePickerPopup
- * @brief Modal popup to pick a node type from an inventory.
+ * @brief Popup to pick a node type from an inventory.
  *
- * Open it with exec(); it returns QDialog::Accepted once a node was picked and
- * get_chosen_node() then gives its type. Its object name is "gnguiNodePicker",
+ * Open it with show(), not exec() (see execute_new_node_context_menu()); its
+ * result() is QDialog::Accepted once a node was picked and get_chosen_node()
+ * then gives its type. Its object name is "gnguiNodePicker",
  * so a host can find it to style it further.
  *
  * Mouse: click a category to enter it, the path above the list to go back up,
@@ -65,8 +66,8 @@ class NodePickerPopup : public QDialog
 public:
   /**
    * @param inventory Node types and their category path ("Erosion/Hydraulic").
-   * @param global_anchor Screen point the card's top left corner sits on (or
-   *        its bottom left, when there is no room below).
+   * @param global_anchor Screen point the card's top left corner sits on,
+   *        moved only as far as it takes to fit on the screen.
    * @param parent The parent widget, if any.
    */
   NodePickerPopup(const std::map<std::string, std::string> &inventory,
@@ -170,7 +171,6 @@ private:
   // --- State
 
   QPoint                   anchor;
-  bool                     opens_above = false;
   QLineEdit               *search = nullptr;
   QString                  query_trimmed;
   std::vector<NodeEntry>   entries;

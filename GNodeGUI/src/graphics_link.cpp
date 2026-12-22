@@ -2,6 +2,7 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include <QGraphicsScene>
@@ -11,6 +12,7 @@
 #include <QPen>
 
 #include "gnodegui/graphics_link.hpp"
+#include "gnodegui/graphics_node.hpp"
 #include "gnodegui/logger.hpp"
 #include "gnodegui/style.hpp"
 #include "gnodegui/utils.hpp"
@@ -34,12 +36,28 @@ GraphicsLink::GraphicsLink(QColor color, LinkType link_type, QGraphicsItem *pare
   this->setZValue(-1);
 }
 
-GraphicsLink::~GraphicsLink()
+GraphicsLink::~GraphicsLink() { this->detach_endnodes(); }
+
+void GraphicsLink::detach_endnodes()
 {
-  if (is_valid(this->node_out))
-    this->node_out->set_is_port_connected(this->port_out_index, nullptr);
-  if (is_valid(this->node_in))
-    this->node_in->set_is_port_connected(this->port_in_index, nullptr);
+  GraphicsNode *out = std::exchange(this->node_out, nullptr);
+  GraphicsNode *in = std::exchange(this->node_in, nullptr);
+  const int     out_port = std::exchange(this->port_out_index, -1);
+  const int     in_port = std::exchange(this->port_in_index, -1);
+
+  if (out)
+  {
+    out->remove_attached_link(this);
+    if (out_port >= 0)
+      out->set_is_port_connected(out_port, nullptr);
+  }
+
+  if (in)
+  {
+    in->remove_attached_link(this);
+    if (in_port >= 0)
+      in->set_is_port_connected(in_port, nullptr);
+  }
 }
 
 QRectF GraphicsLink::boundingRect() const
@@ -186,6 +204,8 @@ void GraphicsLink::set_endnodes(GraphicsNode *from,
                                 GraphicsNode *to,
                                 int           port_to_index)
 {
+  this->detach_endnodes();
+
   if (!from || !to)
   {
     Logger::log()->warn("GraphicsLink::set_endnodes: invalid nodes provided.");
@@ -193,9 +213,8 @@ void GraphicsLink::set_endnodes(GraphicsNode *from,
   }
 
   // put the ports in the right order (from output to input)
-  if (from->get_proxy_ref()->get_port_type(port_from_index) == PortType::OUT)
+  if (from->get_port_type(port_from_index) == PortType::Output)
   {
-    // 'from' is the output node, 'to' is the input node
     this->node_out = from;
     this->port_out_index = port_from_index;
     this->node_in = to;
@@ -203,12 +222,15 @@ void GraphicsLink::set_endnodes(GraphicsNode *from,
   }
   else
   {
-    // 'from' is the input node, 'to' is the output node
     this->node_in = from;
     this->port_in_index = port_from_index;
     this->node_out = to;
     this->port_out_index = port_to_index;
   }
+
+  this->node_out->add_attached_link(this);
+  if (this->node_in != this->node_out)
+    this->node_in->add_attached_link(this);
 }
 
 void GraphicsLink::set_endpoints(const QPointF &start_point, const QPointF &end_point)
@@ -274,15 +296,16 @@ void GraphicsLink::set_endpoints(const QPointF &start_point, const QPointF &end_
   this->setPath(new_path);
 }
 
-void GraphicsLink::set_link_type(const LinkType &new_link_type)
+void GraphicsLink::set_link_type(LinkType new_link_type)
 {
   this->link_type = new_link_type;
-  this->update();
+  this->update_path();
 }
 
-void GraphicsLink::set_pen_style(const Qt::PenStyle &new_pen_style)
+void GraphicsLink::set_pen_style(Qt::PenStyle new_pen_style)
 {
   this->pen_style = new_pen_style;
+  this->update();
 }
 
 void GraphicsLink::set_port_in_index(int new_index) { this->port_in_index = new_index; }
@@ -293,40 +316,45 @@ QPainterPath GraphicsLink::shape() const
 {
   QPainterPathStroker stroker;
   stroker.setWidth(40);
-  QPainterPath widened_path = stroker.createStroke(path());
-  return widened_path.united(path());
+  return stroker.createStroke(path());
+}
+
+LinkType GraphicsLink::next_link_type(LinkType current)
+{
+  auto it = std::find(link_types.begin(), link_types.end(), current);
+  if (it == link_types.end())
+    return link_types.front();
+
+  const size_t index = (std::distance(link_types.begin(), it) + 1) % link_types.size();
+  return link_types[index];
 }
 
 LinkType GraphicsLink::toggle_link_type()
 {
-  // current link type in the list
-  auto it = std::find(this->link_types.begin(), this->link_types.end(), this->link_type);
-
-  size_t index = std::distance(this->link_types.begin(), it);
-  index = (index + 1) % this->link_types.size();
-
-  this->set_link_type(this->link_types[index]);
-  this->update_path();
-
-  return this->link_types[index];
+  const LinkType next = GraphicsLink::next_link_type(this->link_type);
+  this->set_link_type(next);
+  return next;
 }
 
 void GraphicsLink::update_path()
 {
-  // update path (only establisged ones, not the temporary one)
+  // update path (only established ones, not the temporary one)
   if (is_valid(this->node_out) && is_valid(this->node_in))
   {
-    // guards
-    if (port_out_index >= (int)this->node_out->get_geometry().port_rects.size())
+    const auto &out_rects = this->node_out->get_geometry().port_rects;
+    const auto &in_rects = this->node_in->get_geometry().port_rects;
+
+    if (this->port_out_index < 0 ||
+        this->port_out_index >= static_cast<int>(out_rects.size()))
       return;
-    if (port_in_index >= (int)this->node_in->get_geometry().port_rects.size())
+    if (this->port_in_index < 0 ||
+        this->port_in_index >= static_cast<int>(in_rects.size()))
       return;
 
-    QPointF start_point = this->node_out->scenePos() + this->node_out->get_geometry()
-                                                           .port_rects[port_out_index]
-                                                           .center();
-    QPointF end_point = this->node_in->scenePos() +
-                        this->node_in->get_geometry().port_rects[port_in_index].center();
+    const QPointF start_point = this->node_out->scenePos() +
+                                out_rects[this->port_out_index].center();
+    const QPointF end_point = this->node_in->scenePos() +
+                              in_rects[this->port_in_index].center();
 
     this->set_endpoints(start_point, end_point);
   }

@@ -2,7 +2,6 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #include <algorithm>
-#include <sstream>
 #include <utility>
 
 #include <QApplication>
@@ -17,14 +16,48 @@
 
 #include "gnodegui/graphics_link.hpp"
 #include "gnodegui/graphics_node.hpp"
-#include "gnodegui/icons/reload_icon.hpp"
-#include "gnodegui/icons/show_settings_icon.hpp"
 #include "gnodegui/logger.hpp"
 #include "gnodegui/style.hpp"
 #include "gnodegui/utils.hpp"
 
 namespace gngui
 {
+
+namespace
+{
+
+constexpr int   status_icon_size = 16;
+constexpr float status_icon_step = 18.f;
+constexpr float status_icon_half_height = 8.f;
+
+class WidgetResizeFilter : public QObject
+{
+public:
+  explicit WidgetResizeFilter(GraphicsNode *owner, QObject *parent = nullptr)
+      : QObject(parent), owner(owner)
+  {
+  }
+
+  void clear_owner() { this->owner = nullptr; }
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override
+  {
+    if (this->owner && (event->type() == QEvent::Resize ||
+                        event->type() == QEvent::Show ||
+                        event->type() == QEvent::Hide))
+    {
+      this->owner->refresh_geometry();
+    }
+
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  GraphicsNode *owner;
+};
+
+} // namespace
 
 GraphicsNode::GraphicsNode(QPointer<NodeProxy> p_proxy, QGraphicsItem *parent)
     : QGraphicsRectItem(parent), p_proxy(p_proxy)
@@ -47,41 +80,106 @@ GraphicsNode::GraphicsNode(QPointer<NodeProxy> p_proxy, QGraphicsItem *parent)
   this->setOpacity(1.f);
   this->setZValue(0);
 
-  // tooltip
-  const std::string tooltip = this->p_proxy->get_tool_tip_text();
-  if (!tooltip.empty())
-    this->setToolTip(QString::fromStdString(tooltip));
+  this->update_tooltip();
 
   // initialize port states
-  this->is_port_hovered.resize(this->get_nports());
-  this->connected_link_ref.resize(this->get_nports());
+  this->is_port_hovered.resize(this->get_nports(), false);
+  this->connected_link_ref.resize(this->get_nports(), nullptr);
 
   // geometry
   this->update_geometry();
 
   // connect proxy signals
-  this->proxy_ports_changed_connection = QObject::connect(this->p_proxy.data(),
-                                                          &NodeProxy::ports_changed,
-                                                          [this]()
-                                                          { this->on_ports_changed(); });
+  this->connect_proxy_signals();
 }
 
 GraphicsNode::~GraphicsNode()
 {
   Logger::log()->debug("GraphicsNode::~GraphicsNode: {}", this->get_id());
 
+  // disconnect before tearing down so a surviving NodeProxy cannot call into this
+  this->disconnect_proxy_signals();
+
   // stop interactions
   this->setEnabled(false);
   this->setAcceptHoverEvents(false);
   this->setAcceptedMouseButtons(Qt::NoButton);
 
-  // destroy proxy widget safely
-  if (this->proxy_widget)
+  // detach all incident links so ~GraphicsLink never dereferences a destroyed node
+  auto links_copy = this->attached_links;
+  for (GraphicsLink *p_link : links_copy)
+    p_link->detach_endnodes();
+
+  // destroy proxy widget and its owned QWidget safely
+  this->detach_proxy_widget();
+}
+
+void GraphicsNode::add_attached_link(GraphicsLink *p_link)
+{
+  if (!p_link)
+    return;
+
+  if (std::find(this->attached_links.begin(), this->attached_links.end(), p_link) ==
+      this->attached_links.end())
   {
-    this->proxy_widget->setWidget(nullptr);
-    this->proxy_widget->deleteLater();
-    this->proxy_widget = nullptr;
+    this->attached_links.push_back(p_link);
   }
+}
+
+void GraphicsNode::connect_proxy_signals()
+{
+  if (!this->p_proxy)
+    return;
+
+  this->proxy_ports_changed_connection = QObject::connect(this->p_proxy.data(),
+                                                          &NodeProxy::ports_changed,
+                                                          [this]()
+                                                          { this->on_ports_changed(); });
+
+  this->proxy_comment_changed_connection = QObject::connect(
+      this->p_proxy.data(),
+      &NodeProxy::comment_changed,
+      [this]() { this->refresh_geometry(); });
+}
+
+void GraphicsNode::detach_proxy_widget()
+{
+  if (!this->proxy_widget)
+    return;
+
+  QGraphicsProxyWidget *old_proxy = std::exchange(this->proxy_widget, nullptr);
+  QWidget              *old_widget = old_proxy->widget();
+
+  if (this->widget_resize_filter)
+  {
+    static_cast<WidgetResizeFilter *>(this->widget_resize_filter)->clear_owner();
+    if (old_widget)
+      old_widget->removeEventFilter(this->widget_resize_filter);
+    this->widget_resize_filter = nullptr;
+  }
+
+  old_proxy->setWidget(nullptr);
+  old_proxy->setVisible(false);
+  old_proxy->setParentItem(nullptr);
+  if (old_proxy->scene())
+    old_proxy->scene()->removeItem(old_proxy);
+
+  if (old_widget)
+    old_widget->deleteLater();
+  old_proxy->deleteLater();
+}
+
+void GraphicsNode::disconnect_proxy_signals()
+{
+  if (this->proxy_ports_changed_connection)
+    QObject::disconnect(this->proxy_ports_changed_connection);
+  if (this->proxy_comment_changed_connection)
+    QObject::disconnect(this->proxy_comment_changed_connection);
+}
+
+const std::vector<GraphicsLink *> &GraphicsNode::get_attached_links() const
+{
+  return this->attached_links;
 }
 
 std::string GraphicsNode::get_caption() const
@@ -139,9 +237,9 @@ std::string GraphicsNode::get_id() const
 
 std::string GraphicsNode::get_main_category() const
 {
-  std::string node_category = this->get_category();
-  int         pos = node_category.find("/");
-  return node_category.substr(0, pos);
+  const std::string node_category = this->get_category();
+  const size_t      pos = node_category.find('/');
+  return pos == std::string::npos ? node_category : node_category.substr(0, pos);
 }
 
 int GraphicsNode::get_nports() const
@@ -180,7 +278,7 @@ int GraphicsNode::get_port_index(const std::string &id) const
 PortType GraphicsNode::get_port_type(int port_index) const
 {
   if (!this->p_proxy)
-    return PortType::OUT;
+    return PortType::Output;
 
   return this->p_proxy->get_port_type(port_index);
 }
@@ -206,7 +304,10 @@ QSizeF GraphicsNode::get_widget_size() const
 void GraphicsNode::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
 {
   this->is_node_hovered = true;
+  this->hover_t.to(1., GN_STYLE->motion.node_hover_in_ms);
   this->update();
+  if (this->on_hover_enter)
+    this->on_hover_enter();
 
   QGraphicsRectItem::hoverEnterEvent(event);
 }
@@ -214,8 +315,12 @@ void GraphicsNode::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
 void GraphicsNode::hoverLeaveEvent(QGraphicsSceneHoverEvent *event)
 {
   this->is_node_hovered = false;
+  this->reset_is_port_hovered();
+  this->hover_t.to(0., GN_STYLE->motion.node_hover_out_ms);
   this->setCursor(Qt::ArrowCursor);
   this->update();
+  if (this->on_hover_leave)
+    this->on_hover_leave();
 
   QGraphicsRectItem::hoverLeaveEvent(event);
 }
@@ -232,12 +337,12 @@ void GraphicsNode::hoverMoveEvent(QGraphicsSceneHoverEvent *event)
   QGraphicsRectItem::hoverMoveEvent(event);
 }
 
-bool GraphicsNode::is_port_available(int port_index)
+bool GraphicsNode::is_port_available(int port_index) const
 {
   if (port_index < 0 || port_index >= this->get_nports())
     return false;
 
-  if (this->get_port_type(port_index) == PortType::OUT)
+  if (this->get_port_type(port_index) == PortType::Output)
     return true;
 
   if (port_index < static_cast<int>(this->connected_link_ref.size()))
@@ -251,6 +356,12 @@ QVariant GraphicsNode::itemChange(GraphicsItemChange change, const QVariant &val
   if (change == QGraphicsItem::ItemSelectedHasChanged)
   {
     const bool new_selection_state = value.toBool();
+
+    // the ring lands decelerating and lets go a little faster
+    if (new_selection_state)
+      this->select_t.to(1., GN_STYLE->motion.node_select_in_ms, QEasingCurve::OutCubic);
+    else
+      this->select_t.to(0., GN_STYLE->motion.node_select_out_ms, QEasingCurve::OutCubic);
 
     if (new_selection_state)
     {
@@ -269,19 +380,38 @@ QVariant GraphicsNode::itemChange(GraphicsItemChange change, const QVariant &val
     this->update_links();
   }
 
+  // a node added to a graph someone is looking at fades in rather than
+  // popping onto the canvas; a graph built while no view shows it (start-up,
+  // a headless render) is simply there
+  if (change == QGraphicsItem::ItemSceneHasChanged && this->scene() &&
+      !std::exchange(this->has_appeared, true))
+  {
+    const auto views = this->scene()->views();
+    if (!views.isEmpty() && views.first() && views.first()->isVisible())
+    {
+      this->appear_t.set(0.);
+      this->appear_t.to(1., GN_STYLE->motion.node_appear_ms);
+    }
+  }
+
   return QGraphicsItem::itemChange(change, value);
 }
 
 void GraphicsNode::json_from(const nlohmann::json &json)
 {
-  json_safe_get(json, "is_widget_visible", this->is_widget_visible);
+  bool widget_visible = this->is_widget_visible;
+  json_safe_get(json, "is_widget_visible", widget_visible);
+  this->set_widget_visibility(widget_visible);
+
   json_safe_get(json, "is_node_pinned", this->is_node_pinned);
+  this->pin_t.set(this->is_node_pinned ? 1. : 0.);
 
   float x = 0;
   float y = 0;
   json_safe_get(json, "scene_position.x", x);
   json_safe_get(json, "scene_position.y", y);
   this->setPos(QPointF(x, y));
+  this->update();
 }
 
 nlohmann::json GraphicsNode::json_to() const
@@ -304,7 +434,7 @@ nlohmann::json GraphicsNode::json_to() const
 
 void GraphicsNode::mouseMoveEvent(QGraphicsSceneMouseEvent *event)
 {
-  // let the base class handle normal movement
+  // connection-drag target hover is coordinated by GraphViewer without N^2 event filters
   QGraphicsItem::mouseMoveEvent(event);
 }
 
@@ -316,14 +446,13 @@ void GraphicsNode::mousePressEvent(QGraphicsSceneMouseEvent *event)
 
     // Ctrl+click on an output selects every link leaving it
     if (hovered_port_index >= 0 && (event->modifiers() & Qt::ControlModifier) &&
-        this->get_port_type(hovered_port_index) == PortType::OUT)
+        this->get_port_type(hovered_port_index) == PortType::Output && this->scene())
     {
       this->scene()->clearSelection();
-      for (QGraphicsItem *item : this->scene()->items())
-        if (auto *p_link = dynamic_cast<GraphicsLink *>(item))
-          if (p_link->get_node_out() == this &&
-              p_link->get_port_out_index() == hovered_port_index)
-            p_link->setSelected(true);
+      for (GraphicsLink *p_link : this->attached_links)
+        if (p_link->get_node_out() == this &&
+            p_link->get_port_out_index() == hovered_port_index)
+          p_link->setSelected(true);
       this->is_port_pressed = true;
       event->accept();
       return;
@@ -331,12 +460,20 @@ void GraphicsNode::mousePressEvent(QGraphicsSceneMouseEvent *event)
 
     if (hovered_port_index >= 0 && this->is_port_available(hovered_port_index))
     {
+      if ((event->modifiers() & Qt::ShiftModifier) && this->persistent_connection_started)
+      {
+        this->persistent_connection_started(this, hovered_port_index);
+        event->accept();
+        return;
+      }
+
       Logger::log()->trace("GraphicsNode::mousePressEvent: connection_started {}:{}",
                            this->get_id(),
                            hovered_port_index);
 
       this->has_connection_started = true;
       this->setFlag(QGraphicsItem::ItemIsMovable, false);
+      this->node_from = this;
       this->port_index_from = hovered_port_index;
       this->data_type_connecting = this->get_data_type(hovered_port_index);
       if (this->connection_started)
@@ -347,9 +484,42 @@ void GraphicsNode::mousePressEvent(QGraphicsSceneMouseEvent *event)
       event->accept();
       return;
     }
+    else if (hovered_port_index >= 0 &&
+             this->get_port_type(hovered_port_index) == PortType::Input &&
+             hovered_port_index < static_cast<int>(this->connected_link_ref.size()) &&
+             this->connected_link_ref[hovered_port_index])
+    {
+      GraphicsLink *existing_link = this->connected_link_ref[hovered_port_index];
+      GraphicsNode *out_node = existing_link->get_node_out();
+      int           out_port_index = existing_link->get_port_out_index();
+
+      if (out_node && out_port_index >= 0)
+      {
+        Logger::log()->trace("GraphicsNode::mousePressEvent: connection_detached {}:{}",
+                             this->get_id(),
+                             hovered_port_index);
+
+        if (this->connection_detached)
+          this->connection_detached(existing_link);
+
+        this->has_connection_started = true;
+        this->setFlag(QGraphicsItem::ItemIsMovable, false);
+        this->node_from = out_node;
+        this->port_index_from = out_port_index;
+        this->data_type_connecting = out_node->get_data_type(out_port_index);
+        if (this->connection_started)
+          this->connection_started(out_node, out_port_index);
+
+        // accepted without the base handler, which would also select the node
+        this->is_port_pressed = true;
+        event->accept();
+        return;
+      }
+    }
     else
     {
       this->is_node_dragged = true;
+      this->drag_t.to(1., GN_STYLE->motion.node_drag_in_ms, QEasingCurve::OutCubic);
     }
   }
 
@@ -371,67 +541,63 @@ void GraphicsNode::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
     if (this->is_node_dragged)
     {
       this->is_node_dragged = false;
+      this->drag_t.to(0., GN_STYLE->motion.node_drag_out_ms, QEasingCurve::OutCubic);
     }
     else if (this->has_connection_started)
     {
-      bool                   is_dropped = true;
-      QList<QGraphicsItem *> items_under_mouse = scene()->items(event->scenePos());
+      GraphicsNode *source_node = this->node_from ? this->node_from : this;
+      bool          is_dropped = true;
 
-      for (QGraphicsItem *item : items_under_mouse)
+      if (this->scene())
       {
-        if (GraphicsNode *p_target_node = dynamic_cast<GraphicsNode *>(item))
+        const QList<QGraphicsItem *> items_under_mouse = this->scene()->items(
+            event->scenePos());
+
+        for (QGraphicsItem *item : items_under_mouse)
         {
-
-          int hovered_port_index = p_target_node ? p_target_node->get_hovered_port_index()
-                                                 : -1;
-          if (hovered_port_index >= 0 && p_target_node != this)
+          if (GraphicsNode *p_target_node = dynamic_cast<GraphicsNode *>(item))
           {
-            Logger::log()->trace(
-                "GraphicsNode::mouseReleaseEvent: connection_finished {}:{}",
-                p_target_node->get_id(),
-                hovered_port_index);
+            const int hovered_port_index = p_target_node->get_hovered_port_index();
+            if (hovered_port_index >= 0 && p_target_node != source_node)
+            {
+              Logger::log()->trace(
+                  "GraphicsNode::mouseReleaseEvent: connection_finished {}:{}",
+                  p_target_node->get_id(),
+                  hovered_port_index);
 
-            if (this->connection_finished)
-              this->connection_finished(this,
-                                        this->port_index_from,
-                                        p_target_node,
-                                        hovered_port_index);
+              if (this->connection_finished)
+                this->connection_finished(source_node,
+                                          this->port_index_from,
+                                          p_target_node,
+                                          hovered_port_index);
 
-            is_dropped = false;
-            break;
-          }
-          else
-          {
-            is_dropped = true;
-            break;
+              is_dropped = false;
+              break;
+            }
+            else
+            {
+              is_dropped = true;
+              break;
+            }
           }
         }
       }
 
       this->reset_is_port_hovered();
+      this->data_type_connecting.clear();
       this->update();
 
       if (is_dropped)
       {
         Logger::log()->trace("GraphicsNode::mouseReleaseEvent connection_dropped {}",
-                             this->get_id());
+                             source_node->get_id());
 
         if (this->connection_dropped)
-          this->connection_dropped(this, this->port_index_from, event->scenePos());
+          this->connection_dropped(source_node, this->port_index_from, event->scenePos());
       }
 
       this->has_connection_started = false;
-
-      // clean-up port color state
-      for (QGraphicsItem *item : this->scene()->items())
-      {
-        if (GraphicsNode *node = dynamic_cast<GraphicsNode *>(item))
-        {
-          node->data_type_connecting = "";
-          node->update();
-        }
-      }
-
+      this->node_from = nullptr;
       this->setFlag(QGraphicsItem::ItemIsMovable, true);
     }
   }
@@ -443,18 +609,53 @@ void GraphicsNode::mouseReleaseEvent(QGraphicsSceneMouseEvent *event)
   QGraphicsRectItem::mouseReleaseEvent(event);
 }
 
-void GraphicsNode::on_compute_finished()
+void GraphicsNode::mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event)
 {
-  Logger::log()->trace("GraphicsNode::on_compute_finished, node {}", this->get_caption());
-  this->is_node_computing = false;
-  this->compute_ms = this->compute_clock.isValid() ? this->compute_clock.elapsed() : -1;
+  if (event->button() == Qt::LeftButton)
+  {
+    int hovered_port_index = this->get_hovered_port_index();
 
+    if (hovered_port_index >= 0 && this->is_port_available(hovered_port_index) &&
+        this->persistent_connection_started)
+    {
+      // cancel any drag state started by the second click's mousePressEvent
+      this->has_connection_started = false;
+      this->is_port_pressed = false;
+      this->setFlag(QGraphicsItem::ItemIsMovable, true);
+
+      this->persistent_connection_started(this, hovered_port_index);
+      event->accept();
+      return;
+    }
+
+    if (this->double_clicked)
+    {
+      this->double_clicked(this->get_id());
+      event->accept();
+      return;
+    }
+  }
+
+  QGraphicsRectItem::mouseDoubleClickEvent(event);
+}
+
+void GraphicsNode::update_compute_footer()
+{
   if (GN_STYLE->node.show_compute_time && this->footer.isEmpty() &&
       this->geometry.footer_rect.height() == 0.f)
   {
     this->update_geometry();
   }
+}
 
+void GraphicsNode::on_compute_finished()
+{
+  Logger::log()->trace("GraphicsNode::on_compute_finished, node {}", this->get_caption());
+  this->is_node_computing = false;
+  this->compute_ms = this->compute_clock.isValid() ? this->compute_clock.elapsed() : -1;
+  this->compute_t.to(0., GN_STYLE->motion.node_compute_out_ms, QEasingCurve::OutQuad);
+
+  this->update_compute_footer();
   this->update();
 }
 
@@ -463,13 +664,9 @@ void GraphicsNode::on_compute_started()
   Logger::log()->trace("GraphicsNode::on_compute_started, node {}", this->get_caption());
   this->is_node_computing = true;
   this->compute_clock.start();
+  this->compute_t.to(1., GN_STYLE->motion.node_compute_in_ms);
 
-  if (GN_STYLE->node.show_compute_time && this->footer.isEmpty() &&
-      this->geometry.footer_rect.height() == 0.f)
-  {
-    this->update_geometry();
-  }
-
+  this->update_compute_footer();
   this->update();
 }
 
@@ -488,77 +685,102 @@ void GraphicsNode::on_ports_changed()
     std::string   port_id;
   };
 
-  std::vector<AttachedLinkInfo> attached_links;
+  std::vector<AttachedLinkInfo> attached_info;
 
-  if (this->scene())
+  for (GraphicsLink *p_link : this->attached_links)
   {
-    for (QGraphicsItem *item : this->scene()->items())
+    if (p_link->get_node_out() == this)
     {
-      if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-      {
-        if (p_link->get_node_out() == this)
-        {
-          int port_idx = p_link->get_port_out_index();
-          if (port_idx >= 0 && port_idx < (int)this->known_port_ids.size())
-          {
-            attached_links.push_back({p_link, true, this->known_port_ids[port_idx]});
-          }
-        }
+      const int port_idx = p_link->get_port_out_index();
+      if (port_idx >= 0 && port_idx < static_cast<int>(this->known_port_ids.size()))
+        attached_info.push_back({p_link, true, this->known_port_ids[port_idx]});
+    }
 
-        if (p_link->get_node_in() == this)
-        {
-          int port_idx = p_link->get_port_in_index();
-          if (port_idx >= 0 && port_idx < (int)this->known_port_ids.size())
-          {
-            attached_links.push_back({p_link, false, this->known_port_ids[port_idx]});
-          }
-        }
-      }
+    if (p_link->get_node_in() == this)
+    {
+      const int port_idx = p_link->get_port_in_index();
+      if (port_idx >= 0 && port_idx < static_cast<int>(this->known_port_ids.size()))
+        attached_info.push_back({p_link, false, this->known_port_ids[port_idx]});
     }
   }
 
-  // update geometry and clear connected_link_ref to new size
+  // consume renames, rebuild geometry, and clear connected_link_ref cleanly
+  const auto renamed_ports = this->p_proxy->consume_port_renames();
   this->update_geometry();
+  this->connected_link_ref.assign(this->get_nports(), nullptr);
 
-  // reconcile each link with the new ports
+  struct SurvivingLink
+  {
+    GraphicsLink *link = nullptr;
+    bool          is_out = false;
+    int           new_port_index = -1;
+  };
+
+  std::vector<SurvivingLink>  surviving_links;
   std::vector<GraphicsLink *> links_to_delete;
 
-  for (const auto &info : attached_links)
+  for (const auto &info : attached_info)
   {
-    int new_port_index = this->get_port_index(info.port_id);
+    std::string target_port_id = info.port_id;
+    if (auto it = renamed_ports.find(info.port_id); it != renamed_ports.end())
+      target_port_id = it->second;
 
-    // check if port still exists and has the expected direction
+    const int new_port_index = this->get_port_index(target_port_id);
+
+    // check if port still exists, has the expected direction, and matches data type
     bool is_valid_port = (new_port_index >= 0);
     if (is_valid_port)
     {
-      PortType expected_type = info.is_out ? PortType::OUT : PortType::IN;
+      const PortType expected_type = info.is_out ? PortType::Output : PortType::Input;
       if (this->get_port_type(new_port_index) != expected_type)
+      {
         is_valid_port = false;
+      }
+      else
+      {
+        GraphicsNode *other_node = info.is_out ? info.link->get_node_in()
+                                               : info.link->get_node_out();
+        const int     other_port = info.is_out ? info.link->get_port_in_index()
+                                               : info.link->get_port_out_index();
+        if (other_node &&
+            other_node->get_data_type(other_port) != this->get_data_type(new_port_index))
+        {
+          is_valid_port = false;
+        }
+      }
     }
 
     if (is_valid_port)
     {
-      if (info.is_out)
-        info.link->set_port_out_index(new_port_index);
-      else
-        info.link->set_port_in_index(new_port_index);
-
-      this->set_is_port_connected(new_port_index, info.link);
+      surviving_links.push_back({info.link, info.is_out, new_port_index});
     }
-    else
+    else if (std::find(links_to_delete.begin(), links_to_delete.end(), info.link) ==
+             links_to_delete.end())
     {
-      if (std::find(links_to_delete.begin(), links_to_delete.end(), info.link) ==
-          links_to_delete.end())
-      {
-        links_to_delete.push_back(info.link);
-      }
+      links_to_delete.push_back(info.link);
     }
   }
 
-  // delete links connected to ports that no longer exist
+  // delete removed links before assigning surviving ones so stale port indices
+  // cannot clobber a surviving link reassigned to the same index
   for (GraphicsLink *link : links_to_delete)
   {
+    link->detach_endnodes();
     clean_delete_graphics_item(link);
+  }
+
+  for (const auto &entry : surviving_links)
+  {
+    if (std::find(links_to_delete.begin(), links_to_delete.end(), entry.link) !=
+        links_to_delete.end())
+      continue;
+
+    if (entry.is_out)
+      entry.link->set_port_out_index(entry.new_port_index);
+    else
+      entry.link->set_port_in_index(entry.new_port_index);
+
+    this->set_is_port_connected(entry.new_port_index, entry.link);
   }
 
   // refresh curves and visual state
@@ -592,7 +814,7 @@ void GraphicsNode::set_status_icons(const std::vector<StatusIcon> &icons)
   for (const auto &entry : icons)
   {
     auto *pixmap_item = new QGraphicsPixmapItem(this);
-    pixmap_item->setPixmap(entry.icon.pixmap(16, 16));
+    pixmap_item->setPixmap(entry.icon.pixmap(status_icon_size, status_icon_size));
     if (!entry.tooltip.isEmpty())
       pixmap_item->setToolTip(entry.tooltip);
     this->status_icon_items.push_back(pixmap_item);
@@ -604,9 +826,30 @@ void GraphicsNode::set_status_icons(const std::vector<StatusIcon> &icons)
 
 QRectF GraphicsNode::boundingRect() const
 {
-  // the pinned outline is drawn up to 2 pen widths past the body, which
-  // reaches past the node rect at the bottom
-  const qreal m = 2. * GN_STYLE->node.pen_width_selected + 1.;
+  // what is drawn past the body: the selection ring and its aura, which start
+  // a little further out, the pinned halo, the shadow at its most lifted and a
+  // hovered port. The body reaches the node rect at the bottom.
+  const Style::Node &style = GN_STYLE->node;
+  const qreal        travel = GN_STYLE->motion.node_select_travel;
+
+  const qreal ring = 0.5 * style.pen_width_selected + travel;
+  const qreal aura = style.select_aura_offset + travel + 0.5 * style.select_aura_width;
+  const qreal halo = style.pin_halo_offset + GN_STYLE->motion.node_pin_travel +
+                     0.5 * style.pin_halo_width;
+  const qreal port = GN_STYLE->motion.port_hover_growth * style.port_radius;
+
+  qreal shadow = 0.;
+  if (style.shadow_layers > 0)
+  {
+    const int   n = style.shadow_layers;
+    const qreal lift = 1. + style.shadow_drag_lift;
+    shadow = n * (style.shadow_spread +
+                  (style.shadow_spread_lifted - style.shadow_spread) * lift) +
+             style.shadow_offset + style.shadow_offset_step * (n - 1) +
+             style.shadow_offset_lifted * lift;
+  }
+
+  const qreal m = 1. + std::max({ring, aura, halo, port, shadow});
   return QGraphicsRectItem::boundingRect().adjusted(-m, -m, m, m);
 }
 
@@ -619,63 +862,88 @@ void GraphicsNode::paint(QPainter                       *painter,
 
   const qreal lod = option->levelOfDetailFromTransform(painter->worldTransform());
 
-  if (current_widget_size != this->get_widget_size())
-    this->update_geometry();
-
   painter->save();
+
+  const Style::Node &style = GN_STYLE->node;
+  const qreal        hover = this->hover_t.value();
+  const qreal        chosen = this->select_t.value();
+  const qreal        busy = this->compute_t.value();
+  const qreal        pinned = this->pin_t.value();
+  const qreal        dragged = this->drag_t.value();
+  const QRectF       body = this->geometry.body_rect;
+  const qreal        radius = style.rounding_radius;
+
+  // --- Shadow: a few stacked rounded rects rather than a blur. It lifts a
+  // little under the pointer or when selected, and more while dragged.
+
+  if (style.shadow_layers > 0 && lod > style.shadow_min_lod)
+  {
+    const int   n = style.shadow_layers;
+    const qreal lift = std::max(hover, chosen) + style.shadow_drag_lift * dragged;
+    const qreal alpha = style.shadow_alpha +
+                        (style.shadow_alpha_lifted - style.shadow_alpha) * lift;
+    const qreal spread = style.shadow_spread +
+                         (style.shadow_spread_lifted - style.shadow_spread) * lift;
+
+    painter->setPen(Qt::NoPen);
+
+    for (int i = n; i >= 1; i--) // outermost first
+    {
+      const qreal weight = n > 1 ? 1. - (1. - style.shadow_falloff) * (i - 1) / (n - 1)
+                                 : 1.;
+      const qreal grow = i * spread;
+      const qreal drop = style.shadow_offset + style.shadow_offset_step * (i - 1) +
+                         style.shadow_offset_lifted * lift;
+
+      QColor color = style.shadow_color;
+      color.setAlphaF(std::clamp(color.alphaF() * alpha * weight, 0., 1.));
+      painter->setBrush(color);
+      painter->drawRoundedRect(body.adjusted(-grow, -grow + drop, grow, grow + drop),
+                               radius + grow,
+                               radius + grow);
+    }
+  }
 
   // --- Background rectangle
 
-  painter->setBrush(QBrush(GN_STYLE->node.color_bg));
+  painter->setBrush(QBrush(style.color_bg));
   painter->setPen(Qt::NoPen);
-  painter->drawRoundedRect(this->geometry.body_rect,
-                           GN_STYLE->node.rounding_radius,
-                           GN_STYLE->node.rounding_radius);
+  painter->drawRoundedRect(body, radius, radius);
 
-  // --- Add outer border for pinned node
+  // --- Pinned: a thin halo off the body, easing into place
 
-  if (this->is_node_pinned)
+  if (pinned > 0.)
   {
+    QColor halo = style.color_pinned;
+    halo.setAlphaF(halo.alphaF() * style.pin_halo_alpha * pinned);
+
     painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(halo, style.pin_halo_width));
 
-    QPen pen = QPen(GN_STYLE->node.color_pinned, 2.f * GN_STYLE->node.pen_width_selected);
-    pen.setStyle(Qt::DashLine);
-    painter->setPen(pen);
-
-    float w = GN_STYLE->node.pen_width_selected;
-
-    painter->drawRoundedRect(this->geometry.body_rect.adjusted(-w, -w, w, w),
-                             GN_STYLE->node.rounding_radius,
-                             GN_STYLE->node.rounding_radius);
-
-    pen.setStyle(Qt::SolidLine);
-    painter->setPen(pen);
+    const qreal w = style.pin_halo_offset +
+                    GN_STYLE->motion.node_pin_travel * (1. - pinned);
+    painter->drawRoundedRect(body.adjusted(-w, -w, w, w), radius + w, radius + w);
   }
 
   // --- Caption
 
-  // Set pen based on whether the node is selected or not
-  painter->setPen(this->isSelected() ? GN_STYLE->node.color_selected
-                                     : GN_STYLE->node.color_caption);
+  // the caption takes the selection color along with the ring
+  const QColor caption_color = blend(style.color_caption, style.color_selected, chosen);
+
+  painter->setPen(caption_color);
   painter->drawText(this->geometry.caption_pos, this->get_caption().c_str());
 
   // --- Header
 
   std::string main_category = this->get_main_category();
-  QColor      header_color = GN_STYLE->node.color_bg_light;
+  QColor      header_color = style.color_bg_light;
 
-  if (GN_STYLE->node.color_category.contains(main_category))
-    header_color = GN_STYLE->node.color_category.at(main_category);
-
-  if (this->is_node_computing)
-    painter->setBrush(QBrush(header_color, Qt::BDiagPattern));
-  else
-    painter->setBrush(header_color);
+  if (style.color_category.contains(main_category))
+    header_color = style.color_category.at(main_category);
 
   painter->setPen(Qt::NoPen);
   QPainterPath path;
   QRectF       rect = this->geometry.header_rect;
-  float        radius = GN_STYLE->node.rounding_radius;
 
   path.moveTo(rect.left(), rect.bottom());
   path.lineTo(rect.left(), rect.top() + radius);
@@ -685,80 +953,130 @@ void GraphicsNode::paint(QPainter                       *painter,
   path.lineTo(rect.right(), rect.bottom());
   path.closeSubpath();
 
-  painter->drawPath(path);
+  // solid at rest, hatched while computing; the two cross-fade
+  if (busy < 1.)
+  {
+    QColor solid = header_color;
+    solid.setAlphaF(solid.alphaF() * (1. - busy));
+    painter->setBrush(solid);
+    painter->drawPath(path);
+  }
+
+  if (busy > 0.)
+  {
+    QColor hatch = header_color;
+    hatch.setAlphaF(hatch.alphaF() * busy);
+    painter->setBrush(QBrush(hatch, Qt::BDiagPattern));
+    painter->drawPath(path);
+  }
+
+  // --- Icon ahead of the caption, when the application draws them
+
+  if (GN_STYLE->icon_painter && !this->geometry.caption_icon_rect.isEmpty())
+  {
+    painter->save();
+    GN_STYLE->icon_painter(painter,
+                           this->geometry.caption_icon_rect,
+                           blend(caption_color, header_color, style.icon_tint),
+                           this->get_caption());
+    painter->restore();
+  }
 
   // --- Border
 
-  painter->setBrush(Qt::NoBrush);
-  if (this->isSelected())
-    painter->setPen(
-        QPen(GN_STYLE->node.color_selected, GN_STYLE->node.pen_width_selected));
-  else if (this->is_node_hovered)
-    painter->setPen(
-        QPen(GN_STYLE->node.color_border_hovered, GN_STYLE->node.pen_width_hovered));
-  else
-    painter->setPen(QPen(GN_STYLE->node.color_border, GN_STYLE->node.pen_width));
+  // the border travels between its resting and hovered color and width
+  const QColor border_color = blend(style.color_border,
+                                    style.color_border_hovered,
+                                    hover);
+  const qreal  border_width = style.pen_width +
+                             (style.pen_width_hovered - style.pen_width) * hover;
 
-  painter->drawRoundedRect(this->geometry.body_rect,
-                           GN_STYLE->node.rounding_radius,
-                           GN_STYLE->node.rounding_radius);
+  painter->setBrush(Qt::NoBrush);
+  painter->setPen(QPen(border_color, border_width));
+  painter->drawRoundedRect(body, radius, radius);
+
+  // the selection ring arrives from a few pixels out and lands on the border,
+  // with a faint wider ring around it so the node reads as selected where
+  // the ring crosses a busy part of the graph
+  if (chosen > 0.)
+  {
+    const qreal off = GN_STYLE->motion.node_select_travel * (1. - chosen);
+
+    if (style.select_aura_alpha > 0.f)
+    {
+      const qreal a = style.select_aura_offset + off;
+
+      QColor aura = style.color_selected;
+      aura.setAlphaF(aura.alphaF() * style.select_aura_alpha * chosen);
+      painter->setPen(QPen(aura, style.select_aura_width));
+      painter->drawRoundedRect(body.adjusted(-a, -a, a, a), radius + a, radius + a);
+    }
+
+    QColor ring = style.color_selected;
+    ring.setAlphaF(ring.alphaF() * chosen);
+    painter->setPen(QPen(ring, style.pen_width_selected));
+    painter->drawRoundedRect(body.adjusted(-off, -off, off, off),
+                             radius + off,
+                             radius + off);
+  }
 
   // --- Ports
 
-  for (int k = 0; k < this->p_proxy->get_nports(); k++)
+  const int port_count = std::min({this->p_proxy->get_nports(),
+                                   static_cast<int>(this->geometry.port_label_rects.size()),
+                                   static_cast<int>(this->geometry.port_rects.size()),
+                                   static_cast<int>(this->is_port_hovered.size())});
+
+  for (int k = 0; k < port_count; k++)
   {
     // Set alignment based on port type (IN/OUT)
-    int align_flag = (this->get_port_type(k) == PortType::IN) ? Qt::AlignLeft
-                                                              : Qt::AlignRight;
+    int align_flag = (this->get_port_type(k) == PortType::Input) ? Qt::AlignLeft
+                                                                 : Qt::AlignRight;
+
+    // how far this port has answered the pointer, 0..1
+    const qreal heat = this->port_heat(k);
 
     // Draw port labels
-    painter->setPen(Qt::white); // Assuming labels are always white
+    painter->setPen(blend(style.color_port_label, style.color_port_hovered, heat));
     painter->drawText(this->geometry.port_label_rects[k],
                       align_flag,
                       this->get_port_caption(k).c_str());
 
-    // Port appearance when selected or not. The hovered ring keeps a couple of
-    // screen pixels when zoomed out (capped to stay inside the node rect)
-    if (this->is_port_hovered[k])
-      painter->setPen(
-          QPen(GN_STYLE->node.color_port_hovered,
-               std::clamp(2. / lod, qreal(GN_STYLE->node.pen_width_hovered), 8.)));
-    else if (this->is_node_hovered)
-      painter->setPen(
-          QPen(GN_STYLE->node.color_border_hovered, GN_STYLE->node.pen_width_hovered));
-    else
-      painter->setPen(QPen(GN_STYLE->node.color_border, GN_STYLE->node.pen_width));
+    // At rest a port is a dot of its data color seated in the body's edge,
+    // ringed in the body color. Under the pointer it grows a little and the
+    // ring turns bright and keeps a couple of screen pixels when zoomed out
+    // (capped to stay inside the node rect)
+    const qreal hot_width = std::max(qreal(style.port_ring_width),
+                                     std::min(2. / lod, 8.));
+    painter->setPen(
+        QPen(blend(style.color_bg, style.color_port_hovered, heat),
+             style.port_ring_width + (hot_width - style.port_ring_width) * heat));
 
     // Set port brush based on data type compatibility
     std::string data_type = this->get_data_type(k);
-    float       port_radius = GN_STYLE->node.port_radius;
+    float       port_radius = style.port_radius;
     if (!this->data_type_connecting.empty() && data_type != this->data_type_connecting)
     {
-      painter->setBrush(GN_STYLE->node.color_port_not_selectable);
-      port_radius = GN_STYLE->node.port_radius_not_selectable;
+      painter->setBrush(style.color_port_not_selectable);
+      port_radius = style.port_radius_not_selectable;
     }
     else
       painter->setBrush(get_color_from_data_type(data_type));
 
     // Draw the port as a circle (ellipse with equal width and height)
-    painter->drawEllipse(this->geometry.port_rects[k].center(), port_radius, port_radius);
+    const qreal r = std::max(0.f, port_radius - style.port_dot_inset) *
+                    (1. + GN_STYLE->motion.port_hover_growth * heat);
+    painter->drawEllipse(this->geometry.port_rects[k].center(), r, r);
   }
 
   // --- Comment
 
-  std::string comment = this->p_proxy->get_comment();
-
-  if (!comment.empty())
+  if (!this->current_comment.empty())
   {
-    if (comment != this->current_comment)
-      this->update_geometry();
-
     painter->setPen(GN_STYLE->node.color_comment);
     painter->drawText(this->geometry.comment_rect,
                       Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop,
-                      comment.c_str());
-
-    this->current_comment = comment;
+                      QString::fromStdString(this->current_comment));
   }
 
   // --- Footer and compute time, under the node body
@@ -768,7 +1086,7 @@ void GraphicsNode::paint(QPainter                       *painter,
     QRectF text_rect = this->geometry.footer_rect;
     if (!this->status_icon_items.empty())
     {
-      const float icon_width_total = this->status_icon_items.size() * 18.f;
+      const float icon_width_total = this->status_icon_items.size() * status_icon_step;
       text_rect.adjust(icon_width_total, 0.f, 0.f, 0.f);
     }
 
@@ -796,9 +1114,41 @@ void GraphicsNode::paint(QPainter                       *painter,
   painter->restore();
 }
 
+void GraphicsNode::remove_attached_link(GraphicsLink *p_link)
+{
+  std::erase(this->attached_links, p_link);
+}
+
+void GraphicsNode::refresh_geometry()
+{
+  if (!this->p_proxy)
+    return;
+
+  if (this->current_widget_size != this->get_widget_size() ||
+      this->current_comment != this->p_proxy->get_comment())
+  {
+    this->update_geometry();
+    this->update_links();
+    this->update();
+  }
+}
+
+void GraphicsNode::set_connecting_data_type(const std::string &data_type)
+{
+  if (this->data_type_connecting == data_type)
+    return;
+
+  this->data_type_connecting = data_type;
+  this->update();
+}
+
 void GraphicsNode::set_is_node_pinned(bool new_state)
 {
   this->is_node_pinned = new_state;
+  if (new_state)
+    this->pin_t.to(1., GN_STYLE->motion.node_pin_in_ms, QEasingCurve::OutCubic);
+  else
+    this->pin_t.to(0., GN_STYLE->motion.node_pin_out_ms, QEasingCurve::OutCubic);
   this->update();
 }
 
@@ -813,75 +1163,39 @@ void GraphicsNode::set_is_port_connected(int port_index, GraphicsLink *p_link)
 void GraphicsNode::reset_is_port_hovered()
 {
   this->is_port_hovered.assign(this->is_port_hovered.size(), false);
+  this->port_t.to(0., GN_STYLE->motion.port_hover_out_ms);
 }
 
-bool GraphicsNode::sceneEventFilter(QGraphicsItem *watched, QEvent *event)
+void GraphicsNode::on_appear_tick()
 {
-  // Try to cast the watched item to a GraphicsNode
-  if (GraphicsNode *p_node = dynamic_cast<GraphicsNode *>(watched))
-  {
-    // Check for mouse move while connection started
-    if (event->type() == QEvent::GraphicsSceneMouseMove && p_node &&
-        p_node->has_connection_started)
-    {
-      QGraphicsSceneMouseEvent *mouse_event = static_cast<QGraphicsSceneMouseEvent *>(
-          event);
-      QPointF item_pos = mouse_event->scenePos() - this->scenePos();
+  const qreal t = std::clamp(this->appear_t.value(), qreal(0), qreal(1));
+  const qreal s0 = GN_STYLE->motion.node_appear_scale;
 
-      // Update current data type of the building connection
-      if (p_node && this->data_type_connecting != p_node->data_type_connecting)
-      {
-        this->data_type_connecting = p_node->data_type_connecting;
-        this->update();
-      }
+  this->setOpacity(t);
+  this->setTransformOriginPoint(this->boundingRect().center());
+  this->setScale(s0 + (1. - s0) * t);
+}
 
-      if (!p_node)
-        return false; // one got deleted during update
+qreal GraphicsNode::port_heat(int port_index) const
+{
+  if (port_index < 0 || port_index >= int(this->is_port_hovered.size()))
+    return 0.;
 
-      // Update hovering port status
-      if (this->update_is_port_hovered(item_pos))
-      {
-        for (int k = 0; k < this->get_nports(); k++)
-        {
-          if (this->is_port_hovered[k])
-          {
-            if (!p_node)
-              break; // avoid deref if deleted mid-loop
+  // the port the animation belongs to follows it, also on the way out
+  if (port_index == this->hot_port)
+    return (this->is_port_hovered[port_index] || this->port_t.target() == 0.)
+               ? this->port_t.value()
+               : 0.;
 
-            int      from_pidx = p_node->port_index_from;
-            PortType from_ptype = p_node->get_port_type(from_pidx);
-            PortType to_ptype = this->get_port_type(k);
-
-            std::string from_pdata = p_node->get_data_type(from_pidx);
-            std::string to_pdata = this->get_data_type(k);
-
-            // Incompatible or same type → deactivate hover
-            if (from_ptype == to_ptype || from_pdata != to_pdata)
-              this->is_port_hovered[k] = false;
-          }
-        }
-      }
-    }
-  }
-
-  return QGraphicsRectItem::sceneEventFilter(watched, event);
+  return this->is_port_hovered[port_index] ? 1. : 0.;
 }
 
 void GraphicsNode::set_p_proxy(QPointer<NodeProxy> new_p_proxy)
 {
-  if (this->proxy_ports_changed_connection)
-    QObject::disconnect(this->proxy_ports_changed_connection);
-
+  this->disconnect_proxy_signals();
   this->p_proxy = new_p_proxy;
-
-  if (this->p_proxy)
-  {
-    this->proxy_ports_changed_connection = QObject::connect(
-        this->p_proxy.data(),
-        &NodeProxy::ports_changed,
-        [this]() { this->on_ports_changed(); });
-  }
-
+  this->update_tooltip();
+  this->connect_proxy_signals();
   this->on_ports_changed();
 }
 
@@ -897,14 +1211,7 @@ void GraphicsNode::set_widget(QWidget *new_widget, QSize new_widget_size)
     new_widget->setParent(nullptr);
 
   // clean-up existing container
-  if (this->proxy_widget)
-  {
-    QWidget *old = this->proxy_widget->widget();
-    this->proxy_widget->setWidget(nullptr);
-    if (old)
-      old->deleteLater();
-    this->proxy_widget->deleteLater();
-  }
+  this->detach_proxy_widget();
 
   // eventually set widget
   this->proxy_widget = new QGraphicsProxyWidget(this);
@@ -913,6 +1220,13 @@ void GraphicsNode::set_widget(QWidget *new_widget, QSize new_widget_size)
   if (!new_widget_size.isValid())
     new_widget_size = new_widget->sizeHint();
   this->proxy_widget->resize(new_widget_size);
+
+  this->proxy_widget->setVisible(this->is_widget_visible);
+  new_widget->setVisible(this->is_widget_visible);
+
+  auto *filter = new WidgetResizeFilter(this, new_widget);
+  new_widget->installEventFilter(filter);
+  this->widget_resize_filter = filter;
 
   // update the geometry
   this->update_geometry();
@@ -940,14 +1254,26 @@ QWidget *GraphicsNode::get_widget() const
   return this->proxy_widget ? this->proxy_widget->widget() : nullptr;
 }
 
+void GraphicsNode::update_tooltip()
+{
+  if (!this->p_proxy)
+  {
+    this->setToolTip({});
+    return;
+  }
+
+  this->setToolTip(QString::fromStdString(this->p_proxy->get_tool_tip_text()));
+}
+
 void GraphicsNode::update_geometry()
 {
   if (!this->p_proxy)
     return;
 
-  // determine widget size (if any)
+  // determine widget size (if any) and cache comment outside paint()
   QSizeF widget_size = this->get_widget_size();
   this->current_widget_size = widget_size;
+  this->current_comment = this->p_proxy->get_comment();
 
   const bool has_footer = !this->footer.isEmpty() || !this->status_icon_items.empty() ||
                           (GN_STYLE->node.show_compute_time &&
@@ -969,11 +1295,11 @@ void GraphicsNode::update_geometry()
 
   // position status icons at the bottom-left in the footer row
   float       current_x = this->geometry.footer_rect.left();
-  const float icon_y = this->geometry.footer_rect.center().y() - 8.f;
+  const float icon_y = this->geometry.footer_rect.center().y() - status_icon_half_height;
   for (QGraphicsItem *item : this->status_icon_items)
   {
     item->setPos(current_x, icon_y);
-    current_x += 18.f;
+    current_x += status_icon_step;
   }
 
   // update embedded widget position
@@ -981,6 +1307,39 @@ void GraphicsNode::update_geometry()
   {
     this->proxy_widget->setPos(this->geometry.widget_pos);
   }
+}
+
+void GraphicsNode::update_port_hover_for_connection(const QPointF      &scene_pos,
+                                                    const GraphicsNode *source_node,
+                                                    int                 source_port_index)
+{
+  if (!source_node || source_port_index < 0 || !this->p_proxy)
+    return;
+
+  const QPointF item_pos = scene_pos - this->scenePos();
+  bool          changed = this->update_is_port_hovered(item_pos);
+
+  const PortType    from_ptype = source_node->get_port_type(source_port_index);
+  const std::string from_pdata = source_node->get_data_type(source_port_index);
+
+  const int port_count = std::min(this->get_nports(),
+                                  static_cast<int>(this->is_port_hovered.size()));
+  for (int k = 0; k < port_count; k++)
+  {
+    if (this->is_port_hovered[k])
+    {
+      const PortType    to_ptype = this->get_port_type(k);
+      const std::string to_pdata = this->get_data_type(k);
+      if (from_ptype == to_ptype || from_pdata != to_pdata)
+      {
+        this->is_port_hovered[k] = false;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed)
+    this->update();
 }
 
 bool GraphicsNode::update_is_port_hovered(QPointF item_pos)
@@ -1010,7 +1369,18 @@ bool GraphicsNode::update_is_port_hovered(QPointF item_pos)
     }
   }
 
-  // true while a port is hovered, or when one just stopped being hovered
+  if (hovered >= 0)
+  {
+    if (hovered != this->hot_port)
+    {
+      this->hot_port = hovered;
+      this->port_t.set(0.);
+    }
+    this->port_t.to(1., GN_STYLE->motion.port_hover_in_ms);
+  }
+  else
+    this->port_t.to(0., GN_STYLE->motion.port_hover_out_ms);
+
   bool changed = false;
   for (size_t k = 0; k < this->is_port_hovered.size(); k++)
     if (this->is_port_hovered[k] != (int(k) == hovered))
@@ -1019,20 +1389,13 @@ bool GraphicsNode::update_is_port_hovered(QPointF item_pos)
       changed = true;
     }
 
-  return changed || hovered >= 0;
+  return changed;
 }
 
 void GraphicsNode::update_links()
 {
-  if (!this->scene())
-    return;
-
-  for (QGraphicsItem *item : this->scene()->items())
-    if (GraphicsLink *p_link = dynamic_cast<GraphicsLink *>(item))
-    {
-      if (p_link->get_node_out() == this || p_link->get_node_in() == this)
-        p_link->update_path();
-    }
+  for (GraphicsLink *p_link : this->attached_links)
+    p_link->update_path();
 }
 
 // --- helper

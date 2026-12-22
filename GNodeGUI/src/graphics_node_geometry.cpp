@@ -1,8 +1,10 @@
 /* Copyright (c) 2024 Otto Link. Distributed under the terms of the GNU General
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
+#include <algorithm>
 #include <cmath>
 
+#include <QFont>
 #include <QFontMetrics>
 
 #include "gnodegui/graphics_node_geometry.hpp"
@@ -15,7 +17,6 @@ namespace gngui
 GraphicsNodeGeometry::GraphicsNodeGeometry(NodeProxy *p_node_proxy,
                                            QSizeF     widget_size,
                                            bool       footer)
-    : p_node_proxy(p_node_proxy)
 {
   if (!p_node_proxy)
   {
@@ -32,17 +33,17 @@ GraphicsNodeGeometry::GraphicsNodeGeometry(NodeProxy *p_node_proxy,
   this->compute_base_metrics(fm);
   this->footer_height = footer ? this->line_height : 0.f;
   this->compute_node_width(widget_size);
-  this->compute_caption(fm);
-  this->compute_comment_height(fm, this->p_node_proxy->get_comment());
-  this->compute_full_dimensions(widget_size);
+  this->compute_caption(fm, *p_node_proxy);
+  this->compute_comment_height(fm, p_node_proxy->get_comment());
+  this->compute_full_dimensions(widget_size, *p_node_proxy);
   this->compute_body_and_header();
-  this->compute_ports(fm);
+  this->compute_ports(fm, *p_node_proxy);
   this->compute_widget_position();
 }
 
 //
 
-void GraphicsNodeGeometry::compute_base_metrics(QFontMetrics &fm)
+void GraphicsNodeGeometry::compute_base_metrics(const QFontMetrics &fm)
 {
   this->line_height = GN_STYLE->node.vertical_stretching * fm.height();
   this->margin = 2.f * GN_STYLE->node.port_radius;
@@ -68,10 +69,11 @@ void GraphicsNodeGeometry::compute_body_and_header()
                              QSizeF(this->node_width, this->footer_height));
 }
 
-void GraphicsNodeGeometry::compute_caption(const QFontMetrics &fm)
+void GraphicsNodeGeometry::compute_caption(const QFontMetrics &fm,
+                                           const NodeProxy    &node_proxy)
 {
   this->caption_size = fm.size(Qt::TextSingleLine,
-                               this->p_node_proxy->get_caption().c_str());
+                               QString::fromStdString(node_proxy.get_caption()));
   this->caption_pos = QPointF(this->margin + GN_STYLE->node.padding, this->line_height);
 
   // the node's glyph, when the application draws them, goes ahead of the
@@ -112,44 +114,51 @@ void GraphicsNodeGeometry::compute_comment_height(const QFontMetrics &fm,
   this->comment_height = rect.height();
 }
 
-void GraphicsNodeGeometry::compute_full_dimensions(const QSizeF &widget_size)
+void GraphicsNodeGeometry::compute_full_dimensions(const QSizeF    &widget_size,
+                                                   const NodeProxy &node_proxy)
 {
-  float min_width_caption = this->caption_size.width() + 2.f * GN_STYLE->node.padding;
+  float min_width_caption = static_cast<float>(this->caption_size.width()) +
+                            2.f * GN_STYLE->node.padding;
   if (!this->caption_icon_rect.isEmpty())
-    min_width_caption += this->caption_pos.x() - this->caption_icon_rect.left();
-  this->full_width = std::max(min_width_caption, this->node_width) + 2.f * this->margin;
+    min_width_caption += static_cast<float>(this->caption_pos.x() -
+                                            this->caption_icon_rect.left());
+  this->full_width = static_cast<int>(
+      std::ceil(std::max(min_width_caption, this->node_width) + 2.f * this->margin));
 
-  this->full_height = this->line_height * (0.5f + this->p_node_proxy->get_nports()) +
-                      this->header_gap + this->comment_height + this->footer_height +
-                      2.f * this->margin;
+  this->full_height = static_cast<int>(std::ceil(
+      this->line_height * (0.5f + node_proxy.get_nports()) + this->header_gap +
+      this->comment_height + this->footer_height + 2.f * this->margin));
 
   if (widget_size.height() > 0)
   {
-    this->full_height += widget_size.height() +
-                         2.f * GN_STYLE->node.padding_widget_height;
+    this->full_height += static_cast<int>(
+        std::ceil(widget_size.height() + 2.f * GN_STYLE->node.padding_widget_height));
   }
 }
 
 void GraphicsNodeGeometry::compute_node_width(const QSizeF &widget_size)
 {
-  float min_from_widget = widget_size.width() + 2.f * GN_STYLE->node.padding_widget_width;
-  this->node_width = std::max(GN_STYLE->node.width, (float)min_from_widget);
+  const float min_from_widget = static_cast<float>(widget_size.width()) +
+                                2.f * GN_STYLE->node.padding_widget_width;
+
+  this->node_width = std::max(GN_STYLE->node.width, min_from_widget);
 }
 
-void GraphicsNodeGeometry::compute_ports(const QFontMetrics &fm)
+void GraphicsNodeGeometry::compute_ports(const QFontMetrics &fm,
+                                         const NodeProxy    &node_proxy)
 {
   float y = this->header_rect.bottom() + GN_STYLE->node.padding;
   float diameter = 2.f * GN_STYLE->node.port_radius;
   float label_x = this->margin + 2.f * GN_STYLE->node.padding;
   float label_w = this->node_width - 4.f * GN_STYLE->node.padding;
 
-  for (int i = 0; i < this->p_node_proxy->get_nports(); i++)
+  for (int i = 0; i < node_proxy.get_nports(); i++)
   {
     this->port_label_rects.emplace_back(QRectF(label_x, y, label_w, this->line_height));
 
     float cy = y + 0.5f * fm.height() - GN_STYLE->node.port_radius;
 
-    float cx = (this->p_node_proxy->get_port_type(i) == PortType::IN)
+    float cx = (node_proxy.get_port_type(i) == PortType::Input)
                    ? this->margin - GN_STYLE->node.port_radius
                    : this->margin + this->node_width - GN_STYLE->node.port_radius;
 

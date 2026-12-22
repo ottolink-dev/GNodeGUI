@@ -2,13 +2,18 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #pragma once
-#include <functional>
+#include <map>
+#include <optional>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include <QGraphicsItem>
 #include <QGraphicsView>
-#include <QJsonObject>
+#include <QPointF>
 #include <QTimer>
+#include <QVariantAnimation>
 
 #include "nlohmann/json.hpp"
 
@@ -37,8 +42,9 @@ class GraphViewer : public QGraphicsView
 
 public:
   explicit GraphViewer(std::string id = "graph", QWidget *parent = nullptr);
+  ~GraphViewer() override;
 
-  // --- Serializzation
+  // --- Serialization
 
   void           json_from(nlohmann::json json, bool clear_existing_content = true);
   nlohmann::json json_to() const;
@@ -47,10 +53,11 @@ public:
 
   void        add_group(); // around the selected nodes, if any
   void        add_item(QGraphicsItem *item, QPointF scene_pos = QPointF(0.f, 0.f));
-  void        add_link(const std::string &id_out,
-                       const std::string &port_id_out,
-                       const std::string &to_in,
-                       const std::string &port_id_in);
+  void        add_link(const std::string      &id_out,
+                       const std::string      &port_id_out,
+                       const std::string      &to_in,
+                       const std::string      &port_id_in,
+                       std::optional<LinkType> link_type = std::nullopt);
   std::string add_node(NodeProxy         *p_node_proxy,
                        QPointF            scene_pos,
                        const std::string &node_id = "");
@@ -86,6 +93,7 @@ public:
   bool execute_new_node_context_menu();
   void toggle_link_type();
   void zoom_to_content();
+  void update_style();
 
   // --- Getters
 
@@ -159,10 +167,13 @@ Q_SIGNALS:
   void new_node_request(std::string type, QPointF scene_pos);
   void node_deleted(std::string node_id);
   void node_deselected(std::string node_id);
+  void node_hovered(std::string node_id);
   void node_reload_request(std::string node_id);
   void node_selected(std::string node_id);
+  void node_unhovered(std::string node_id);
   void node_settings_request(std::string node_id);
   void node_right_clicked(std::string node_id, QPointF scene_pos);
+  void node_double_clicked(std::string node_id);
   void node_type_dropped(std::string node_type, QPointF scene_pos);
   void nodes_copy_request(std::vector<std::string> id_list,
                           std::vector<QPointF>     scene_pos_list);
@@ -198,6 +209,7 @@ protected:
   void mouseMoveEvent(QMouseEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
+  bool viewportEvent(QEvent *event) override;
   void wheelEvent(QWheelEvent *event) override;
 
   void dragEnterEvent(QDragEnterEvent *event) override;
@@ -214,15 +226,32 @@ private Q_SLOTS:
                               int           port_to_index);
 
   void on_connection_started(GraphicsNode *from_node, int port_index);
+  void on_persistent_connection_started(GraphicsNode *from_node, int port_index);
 
 private:
+  void clear_connection_state();
   void delete_graphics_link(GraphicsLink *,
                             bool link_will_be_replaced = false,
                             bool notify = true);
   void delete_graphics_node(GraphicsNode *p_node, bool notify = true);
+  void update_connection_drag(const QPointF &scene_pos);
 
   // smallest view scale allowed, see Style::Viewer::zoom_min
   qreal min_zoom() const;
+
+  // the wheel sets a scale to reach and the view glides there in log-scale,
+  // keeping the scene point under zoom_anchor still; zoom to content glides
+  // scale and center together (durations in Style::Motion)
+  void              stop_view_animations();
+  void              zoom_step(qreal new_scale);
+  QVariantAnimation zoom_glide;
+  qreal             zoom_goal = 0.; // 0: no glide under way
+  QPoint            zoom_anchor;    // in viewport coordinates
+  QVariantAnimation fit_glide;
+  qreal             fit_start_log_scale = 0.;
+  qreal             fit_end_log_scale = 0.;
+  QPointF           fit_start_center;
+  QPointF           fit_end_center;
 
   // --- Members
 
@@ -234,8 +263,17 @@ private:
   // all nodes available store as a map of (node type, node category)
   std::map<std::string, std::string> node_inventory;
 
-  GraphicsLink *temp_link = nullptr;   // Temporary link
+  // O(1) lookup table for active GraphicsNodes owned by the scene
+  std::unordered_map<std::string, GraphicsNode *> nodes_by_id;
+
+  GraphicsLink *temp_link = nullptr; // Temporary link
+  QPointF       temp_link_start;
   GraphicsNode *source_node = nullptr; // Source node for the connection
+  GraphicsNode *hovered_target_node = nullptr;
+  int           source_port_index = -1;
+  bool          is_persistent_connection_active = false;
+  bool          is_rubber_band_selecting = false;
+  bool          suppress_next_context_menu = false;
   LinkType      current_link_type = LinkType::CUBIC;
   bool          is_selecting_all = false;
 
