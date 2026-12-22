@@ -9,7 +9,6 @@
 #include <QGraphicsView>
 #include <QJsonObject>
 #include <QTimer>
-#include <QVariantAnimation>
 
 #include "nlohmann/json.hpp"
 
@@ -87,7 +86,6 @@ public:
   bool execute_new_node_context_menu();
   void toggle_link_type();
   void zoom_to_content();
-  void update_style();
 
   // --- Getters
 
@@ -161,13 +159,10 @@ Q_SIGNALS:
   void new_node_request(std::string type, QPointF scene_pos);
   void node_deleted(std::string node_id);
   void node_deselected(std::string node_id);
-  void node_hovered(std::string node_id);
   void node_reload_request(std::string node_id);
   void node_selected(std::string node_id);
-  void node_unhovered(std::string node_id);
   void node_settings_request(std::string node_id);
   void node_right_clicked(std::string node_id, QPointF scene_pos);
-  void node_double_clicked(std::string node_id);
   void node_type_dropped(std::string node_type, QPointF scene_pos);
   void nodes_copy_request(std::vector<std::string> id_list,
                           std::vector<QPointF>     scene_pos_list);
@@ -203,7 +198,6 @@ protected:
   void mouseMoveEvent(QMouseEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
   void mouseReleaseEvent(QMouseEvent *event) override;
-  bool viewportEvent(QEvent *event) override;
   void wheelEvent(QWheelEvent *event) override;
 
   void dragEnterEvent(QDragEnterEvent *event) override;
@@ -220,10 +214,8 @@ private Q_SLOTS:
                               int           port_to_index);
 
   void on_connection_started(GraphicsNode *from_node, int port_index);
-  void on_persistent_connection_started(GraphicsNode *from_node, int port_index);
 
 private:
-  void cancel_persistent_connection();
   void delete_graphics_link(GraphicsLink *,
                             bool link_will_be_replaced = false,
                             bool notify = true);
@@ -231,20 +223,6 @@ private:
 
   // smallest view scale allowed, see Style::Viewer::zoom_min
   qreal min_zoom() const;
-
-  // the wheel sets a scale to reach and the view glides there in log-scale,
-  // keeping the scene point under zoom_anchor still; zoom to content glides
-  // scale and center together (durations in Style::Motion)
-  void              stop_view_animations();
-  void              zoom_step(qreal new_scale);
-  QVariantAnimation zoom_glide;
-  qreal             zoom_goal = 0.; // 0: no glide under way
-  QPoint            zoom_anchor;    // in viewport coordinates
-  QVariantAnimation fit_glide;
-  qreal             fit_start_log_scale = 0.;
-  qreal             fit_end_log_scale = 0.;
-  QPointF           fit_start_center;
-  QPointF           fit_end_center;
 
   // --- Members
 
@@ -258,8 +236,6 @@ private:
 
   GraphicsLink *temp_link = nullptr;   // Temporary link
   GraphicsNode *source_node = nullptr; // Source node for the connection
-  int           source_port_index = -1;
-  bool          is_persistent_connection_active = false;
   LinkType      current_link_type = LinkType::CUBIC;
   bool          is_selecting_all = false;
 

@@ -14,7 +14,6 @@
 
 #include "nlohmann/json.hpp"
 
-#include "gnodegui/fade.hpp"
 #include "gnodegui/graphics_link.hpp"
 #include "gnodegui/graphics_node_geometry.hpp"
 #include "gnodegui/logger.hpp"
@@ -58,11 +57,10 @@ public:
 
   void set_is_node_pinned(bool new_state);
   void set_is_port_connected(int port_index, GraphicsLink *p_link);
-  int  get_hovered_port_index() const;
   void set_p_proxy(QPointer<NodeProxy> new_p_proxy);
 
-  void     set_widget(QWidget *new_widget, QSize widget_size = QSize());
-  void     set_widget_visibility(bool is_visible);
+  void set_widget(QWidget *new_widget, QSize widget_size = QSize());
+  void set_widget_visibility(bool is_visible);
   QWidget *get_widget() const;
 
   // --- UI
@@ -91,33 +89,23 @@ public:
       connection_dropped;
   std::function<
       void(GraphicsNode *from, int port_from_index, GraphicsNode *to, int port_to_index)>
-                                                          connection_finished;
-  std::function<void(GraphicsNode *from, int port_index)> connection_started;
-  std::function<void(GraphicsNode *from, int port_index)> persistent_connection_started;
-  std::function<void(GraphicsLink *link)>                 connection_detached;
-  std::function<void(const std::string &id)>              selected;
-  std::function<void(const std::string &id)>              deselected;
+                                                                connection_finished;
+  std::function<void(GraphicsNode *from, int port_index)>       connection_started;
+  std::function<void(const std::string &id)>                    selected;
+  std::function<void(const std::string &id)>                    deselected;
   std::function<void(const std::string &id, QPointF scene_pos)> right_clicked;
-  std::function<void(const std::string &id)>                    double_clicked;
 
 protected:
   // --- Qt methods override
 
-  void hoverEnterEvent(QGraphicsSceneHoverEvent *event) override;
-  void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override;
-
-public:
-  std::function<void()> on_hover_enter;
-  std::function<void()> on_hover_leave;
-
-protected:
+  void     hoverEnterEvent(QGraphicsSceneHoverEvent *event) override;
+  void     hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override;
   void     hoverMoveEvent(QGraphicsSceneHoverEvent *event) override;
   QRectF   boundingRect() const override;
   QVariant itemChange(GraphicsItemChange change, const QVariant &value) override;
   void     mouseMoveEvent(QGraphicsSceneMouseEvent *event);
   void     mousePressEvent(QGraphicsSceneMouseEvent *event) override;
   void     mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override;
-  void     mouseDoubleClickEvent(QGraphicsSceneMouseEvent *event) override;
   bool     sceneEventFilter(QGraphicsItem *watched, QEvent *event) override;
 
   virtual void paint(QPainter                       *painter,
@@ -129,6 +117,7 @@ private:
 
   // --- Hover state
 
+  int  get_hovered_port_index() const;
   bool update_is_port_hovered(QPointF scene_pos);
   void update_links();
   void reset_is_port_hovered();
@@ -155,26 +144,9 @@ private:
   bool                         is_widget_visible = true;
   bool                         has_connection_started = false;
   bool                         is_port_pressed = false;
-  GraphicsNode                *node_from = nullptr;
   int                          port_index_from;
   std::string                  data_type_connecting = "";
   QGraphicsProxyWidget        *proxy_widget = nullptr; // owned by this
-
-  // --- Motion: each is 0 at rest and 1 fully in the state it names, the
-  // painter blends between the two looks (durations in Style::Motion)
-
-  qreal port_heat(int port_index) const;
-  void  on_appear_tick();
-
-  Fade hover_t{[this]() { this->update(); }};   // pointer over the node
-  Fade select_t{[this]() { this->update(); }};  // selected
-  Fade compute_t{[this]() { this->update(); }}; // computing
-  Fade pin_t{[this]() { this->update(); }};     // pinned
-  Fade port_t{[this]() { this->update(); }};    // the port under the pointer
-  Fade drag_t{[this]() { this->update(); }};    // dragged, lifts the shadow
-  Fade appear_t{[this]() { this->on_appear_tick(); }, 1.};
-  int  hot_port = -1;        // the port port_t belongs to
-  bool has_appeared = false; // the arrival fade runs once
 };
 
 // --- helper

@@ -1,10 +1,7 @@
-#include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_group.hpp"
-#include "gnodegui/node_picker_popup.hpp"
 #include "gnodegui/style.hpp"
 
-#include <QLineEdit>
 #include <QSignalSpy>
 #include <QtTest>
 
@@ -120,17 +117,12 @@ private Q_SLOTS:
   {
     TestViewer viewer;
 
-    // the wheel glides to its goal; without motion it lands at once
-    gngui::Fade::set_enabled(false);
-
     viewer.wheel(120, 40);
     QVERIFY(viewer.transform().m11() <= GN_STYLE->viewer.zoom_max + 1e-6);
 
     // three nodes fit well before zoom_min, which is then the limit
     viewer.wheel(-120, 80);
     QVERIFY(viewer.transform().m11() >= GN_STYLE->viewer.zoom_min - 1e-6);
-
-    gngui::Fade::set_enabled(true);
   }
 
   void port_click_does_not_select_node()
@@ -230,112 +222,6 @@ private Q_SLOTS:
     QVERIFY(viewer.node("a")->isSelected());
     QVERIFY(viewer.node("b")->isSelected());
     QVERIFY(!viewer.node("c")->isSelected());
-  }
-
-  void new_node_picker_browses_searches_and_caps()
-  {
-    TestViewer viewer;
-
-    std::map<std::string, std::string> inventory;
-    for (int k = 0; k < 100; ++k)
-    {
-      inventory["Alpha_" + std::to_string(k)] = "CatA/Sub1";
-      inventory["Beta_" + std::to_string(k)] = "CatB/Sub2";
-      inventory["Flow_" + std::to_string(k)] = "CatC";
-    }
-    viewer.set_node_inventory(inventory);
-
-    GN_STYLE->viewer.max_filtered_nodes = 15;
-    QSignalSpy new_node_spy(&viewer, &gngui::GraphViewer::new_node_request);
-
-    QCursor::setPos(100, 100);
-
-    QTimer::singleShot(50,
-                       []()
-                       {
-                         auto *picker = qobject_cast<gngui::NodePickerPopup *>(
-                             QApplication::activePopupWidget());
-                         QVERIFY(picker);
-
-                         // Ensure the picker always closes when this lambda returns (even
-                         // if a QCOMPARE fails)
-                         const auto guard = qScopeGuard(
-                             [picker]()
-                             {
-                               if (picker->isVisible())
-                                 picker->reject();
-                             });
-
-                         QCOMPARE(picker->objectName(),
-                                  QStringLiteral("gnguiNodePicker"));
-
-                         QLineEdit *search = picker->findChild<QLineEdit *>();
-                         QVERIFY(search);
-
-                         const QPoint initial_pos = picker->pos();
-                         using Path = std::vector<std::string>;
-
-                         // --- Top level lists the three categories
-
-                         QCOMPARE(picker->get_row_count(), 3);
-                         QVERIFY(picker->is_row_category(0));
-                         QCOMPARE(picker->get_row_label(2), QStringLiteral("CatC"));
-
-                         // --- Broad search ('e' matches Beta_0..99 = 100 nodes) is
-                         // capped
-
-                         search->setText("e");
-                         QCoreApplication::processEvents();
-
-                         QCOMPARE(picker->get_row_count(), 15);
-                         QCOMPARE(picker->get_hidden_match_count(), size_t(85));
-                         QCOMPARE(picker->get_active_row(), 0);
-                         QCOMPARE(picker->pos(), initial_pos);
-
-                         // --- Clearing the search brings the categories back
-
-                         search->clear();
-                         QCoreApplication::processEvents();
-
-                         QCOMPARE(picker->get_row_count(), 3);
-                         QCOMPARE(picker->get_hidden_match_count(), size_t(0));
-                         QCOMPARE(picker->pos(), initial_pos);
-
-                         // --- Keyboard browsing: into CatA and back out onto it
-
-                         QTest::keyClick(search, Qt::Key_Down);
-                         QTest::keyClick(search, Qt::Key_Right);
-                         QCOMPARE(picker->get_browse_path(), Path{"CatA"});
-                         QCOMPARE(picker->get_row_label(0), QStringLiteral("Sub1"));
-                         QVERIFY(picker->is_row_category(0));
-
-                         QTest::keyClick(search, Qt::Key_Backspace);
-                         QVERIFY(picker->get_browse_path().empty());
-                         QCOMPARE(picker->get_active_row(), 0);
-                         QCOMPARE(picker->pos(), initial_pos);
-
-                         // --- Typing inside a category searches every node
-
-                         QTest::keyClick(search, Qt::Key_Down);
-                         QTest::keyClick(search, Qt::Key_Return);
-                         QCOMPARE(picker->get_browse_path(), Path{"CatB"});
-
-                         QTest::keyClicks(search, "Flow_42");
-                         QCoreApplication::processEvents();
-
-                         QCOMPARE(picker->get_row_count(), 1);
-                         QCOMPARE(picker->get_row_label(0), QStringLiteral("Flow_42"));
-                         QCOMPARE(picker->pos(), initial_pos);
-
-                         // --- Return picks the top match
-
-                         QTest::keyClick(search, Qt::Key_Return);
-                       });
-
-    const bool created = viewer.execute_new_node_context_menu();
-    QVERIFY(created);
-    QCOMPARE(new_node_spy.count(), 1);
-    QCOMPARE(new_node_spy.takeFirst().at(0).value<std::string>(), std::string("Flow_42"));
   }
 };
 

@@ -2,27 +2,24 @@
  * Public License. The full license is in the file LICENSE, distributed with
  * this software. */
 #include <algorithm>
-#include <cmath>
 #include <fstream>
 #include <iostream>
 
-#include <QCursor>
+#include <QCoreApplication>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QMenu>
 #include <QMimeData>
-#include <QNativeGestureEvent>
-#include <QPointingDevice>
-#include <QScrollBar>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
-#include "gnodegui/fade.hpp"
 #include "gnodegui/graph_viewer.hpp"
 #include "gnodegui/graphics_comment.hpp"
 #include "gnodegui/graphics_group.hpp"
 #include "gnodegui/icon_button.hpp"
 #include "gnodegui/logger.hpp"
-#include "gnodegui/node_picker_popup.hpp"
 #include "gnodegui/style.hpp"
 #include "gnodegui/utils.hpp"
 
@@ -92,38 +89,6 @@ GraphViewer::GraphViewer(std::string id, QWidget *parent) : QGraphicsView(parent
                 });
 
   this->setBackgroundBrush(QBrush(GN_STYLE->viewer.color_bg));
-
-  // wheel zoom glides in log-scale so its speed looks even at any zoom
-  this->zoom_glide.setEasingCurve(QEasingCurve::OutCubic);
-  this->connect(&this->zoom_glide,
-                &QVariantAnimation::valueChanged,
-                this,
-                [this](const QVariant &value)
-                { this->zoom_step(std::exp(value.toReal())); });
-  this->connect(&this->zoom_glide,
-                &QVariantAnimation::finished,
-                this,
-                [this]() { this->zoom_goal = 0.; });
-
-  // zoom to content glides scale (in log-scale) and center together
-  this->fit_glide.setEasingCurve(QEasingCurve::OutCubic);
-  this->connect(&this->fit_glide,
-                &QVariantAnimation::valueChanged,
-                this,
-                [this](const QVariant &value)
-                {
-                  const qreal t = value.toReal();
-                  const qreal target = std::exp(
-                      this->fit_start_log_scale +
-                      (this->fit_end_log_scale - this->fit_start_log_scale) * t);
-                  const QPointF center = this->fit_start_center +
-                                         (this->fit_end_center - this->fit_start_center) *
-                                             t;
-                  const qreal current = this->transform().m11();
-                  if (current > 0. && target > 0.)
-                    this->scale(target / current, target / current);
-                  this->centerOn(center);
-                });
 
   if (GN_STYLE->viewer.add_toolbar)
     this->add_toolbar(GN_STYLE->viewer.toolbar_window_pos);
@@ -225,20 +190,8 @@ std::string GraphViewer::add_node(NodeProxy         *p_node_proxy,
   p_node->right_clicked = [this](const std::string &port_index, QPointF scene_pos)
   { this->on_node_right_clicked(port_index, scene_pos); };
 
-  p_node->double_clicked = [this](const std::string &id)
-  { Q_EMIT this->node_double_clicked(id); };
-
   p_node->connection_started = [this](GraphicsNode *from, int port_index)
   { this->on_connection_started(from, port_index); };
-
-  p_node->persistent_connection_started = [this](GraphicsNode *from, int port_index)
-  { this->on_persistent_connection_started(from, port_index); };
-
-  p_node->connection_detached = [this](GraphicsLink *p_link)
-  {
-    if (p_link && p_link->get_node_out() && p_link->get_node_in())
-      this->request_deletion({}, {endpoints(p_link)});
-  };
 
   p_node->connection_finished =
       [this](GraphicsNode *from, int port_from_index, GraphicsNode *to, int port_to_index)
@@ -261,12 +214,6 @@ std::string GraphViewer::add_node(NodeProxy         *p_node_proxy,
     Q_EMIT this->node_deselected(node_id);
     Q_EMIT this->selection_has_changed();
   };
-
-  p_node->on_hover_enter = [this, p_node]()
-  { Q_EMIT this->node_hovered(p_node->get_id()); };
-
-  p_node->on_hover_leave = [this, p_node]()
-  { Q_EMIT this->node_unhovered(p_node->get_id()); };
 
   // if nothing provided, generate a unique id based on the object address
   std::string nid = node_id.empty() ? std::to_string(reinterpret_cast<uintptr_t>(p_node))
@@ -605,14 +552,125 @@ void GraphViewer::dropEvent(QDropEvent *event)
 
 bool GraphViewer::execute_new_node_context_menu()
 {
+  std::unique_ptr<QMenu> menu = std::make_unique<QMenu>(this);
+
   // backup mouse position
-  const QPointF mouse_scene_pos = this->get_mouse_scene_pos();
+  QPointF mouse_scene_pos = this->get_mouse_scene_pos();
 
-  NodePickerPopup picker(this->node_inventory, QCursor::pos(), this);
+  // add filterbox to the context menu
+  QLineEdit *text_box = new QLineEdit(menu.get());
+  text_box->setPlaceholderText(QStringLiteral("Filter or [SPACE]"));
+  text_box->setClearButtonEnabled(true);
 
-  if (picker.exec() == QDialog::Accepted && !picker.get_chosen_node().empty())
+  QWidgetAction *text_box_action = new QWidgetAction(menu.get());
+  text_box_action->setDefaultWidget(text_box);
+
+  menu->addAction(text_box_action);
+
+  // sort node types by category (not by types for the treeview)
+  std::vector<std::pair<std::string, std::string>> pairs;
+  pairs.reserve(this->node_inventory.size());
+  for (const auto &entry : this->node_inventory)
+    pairs.push_back(entry);
+
+  std::sort(pairs.begin(),
+            pairs.end(),
+            [](const std::pair<std::string, std::string> &a,
+               const std::pair<std::string, std::string> &b)
+            {
+              if (a.second == b.second)
+                return a.first < b.first;
+              return a.second < b.second;
+            });
+
+  // to keep track of created submenus
+  std::map<std::string, QMenu *> category_map;
+
+  for (const auto &p : pairs)
   {
-    Q_EMIT this->new_node_request(picker.get_chosen_node(), mouse_scene_pos);
+    const std::string              &action_name = p.first;
+    const std::vector<std::string> &action_categories = split_string(p.second, '/');
+
+    QMenu *parent_menu = menu.get();
+
+    // traverse the category hierarchy
+    for (const std::string &category : action_categories)
+    {
+      // create submenu if it does not exist or add
+      if (!category_map.contains(category))
+        category_map[category] = parent_menu->addMenu(category.c_str());
+
+      // and set the submenu as the "current" menu
+      parent_menu = category_map.at(category);
+    }
+
+    // eventually add the action at the deepest category level
+    parent_menu->addAction(action_name.c_str());
+  }
+
+  // setup filtering
+  bool submenu_active = true;
+  bool filtering_active = false;
+  QMenu *raw_menu = menu.get();
+
+  this->connect(
+      text_box,
+      &QLineEdit::textEdited,
+      [this, raw_menu, category_map, &submenu_active, &filtering_active](const QString &text)
+      {
+        // rebuild the menu from scratch
+        if (submenu_active)
+        {
+          for (auto &[_, submenu] : category_map)
+            raw_menu->removeAction(submenu->menuAction());
+
+          submenu_active = false;
+        }
+
+        // add everything
+        if (!filtering_active)
+        {
+          for (const auto &[key, _] : this->node_inventory)
+            raw_menu->addAction(QString::fromStdString(key));
+
+          filtering_active = true;
+        }
+
+        // determine who's visible
+        std::map<std::string, bool> is_visible;
+
+        for (const auto &[key, _] : this->node_inventory)
+        {
+          QString    key_qstr = QString::fromStdString(key);
+          const bool match = key_qstr.contains(text, Qt::CaseInsensitive);
+
+          if (text.isEmpty() || text.compare(" ") == 0)
+            is_visible[key] = true;
+          else
+            is_visible[key] = match;
+        }
+
+        // apply visibility
+        for (auto action : raw_menu->actions())
+        {
+          std::string key = action->text().toStdString();
+          if (!key.empty()) // skip text box...
+          {
+            auto it = is_visible.find(key);
+            if (it != is_visible.end())
+              action->setVisible(it->second);
+          }
+        }
+      });
+
+  // make sure the text box gets focus so the user doesn't have to click on it
+  text_box->setFocus();
+
+  QAction *selected_action = menu->exec(QCursor::pos());
+
+  if (selected_action)
+  {
+    Q_EMIT this->new_node_request(selected_action->text().toStdString(), mouse_scene_pos);
     return true;
   }
 
@@ -862,13 +920,6 @@ nlohmann::json GraphViewer::json_to() const
 
 void GraphViewer::keyPressEvent(QKeyEvent *event)
 {
-  if (event->key() == Qt::Key_Escape && this->is_persistent_connection_active)
-  {
-    this->cancel_persistent_connection();
-    event->accept();
-    return;
-  }
-
   if (event->key() == Qt::Key_Shift)
     this->setDragMode(QGraphicsView::RubberBandDrag);
 
@@ -970,38 +1021,6 @@ void GraphViewer::mouseMoveEvent(QMouseEvent *event)
 
 void GraphViewer::mousePressEvent(QMouseEvent *event)
 {
-  // a click or a pan takes over from a glide still under way
-  this->stop_view_animations();
-
-  if (this->is_persistent_connection_active)
-  {
-    if (event->button() == Qt::RightButton)
-    {
-      this->cancel_persistent_connection();
-      event->accept();
-      return;
-    }
-
-    if (event->button() == Qt::LeftButton)
-    {
-      QGraphicsItem *item = this->itemAt(event->pos());
-
-      if (auto *p_node = dynamic_cast<GraphicsNode *>(item))
-      {
-        int port_index = p_node->get_hovered_port_index();
-        if (port_index >= 0)
-        {
-          this->on_connection_finished(this->source_node,
-                                       this->source_port_index,
-                                       p_node,
-                                       port_index);
-          event->accept();
-          return;
-        }
-      }
-    }
-  }
-
   if (event->button() == Qt::RightButton)
   {
     QGraphicsItem *item = this->itemAt(event->pos());
@@ -1111,8 +1130,6 @@ void GraphViewer::on_connection_finished(GraphicsNode *from_node,
   clean_delete_graphics_item(this->temp_link);
   this->temp_link = nullptr;
   this->source_node = nullptr;
-  this->source_port_index = -1;
-  this->is_persistent_connection_active = false;
 
   const PortType from_type = from_node->get_port_type(port_from_index);
   const PortType to_type = to_node->get_port_type(port_to_index);
@@ -1194,44 +1211,6 @@ void GraphViewer::on_connection_started(GraphicsNode *from_node, int port_index)
 
   Q_EMIT this->connection_started(from_node->get_id(),
                                   from_node->get_port_id(port_index));
-}
-
-void GraphViewer::on_persistent_connection_started(GraphicsNode *from_node,
-                                                   int           port_index)
-{
-  this->cancel_persistent_connection();
-
-  this->source_node = from_node;
-  this->source_port_index = port_index;
-  this->is_persistent_connection_active = true;
-
-  QColor color = get_color_from_data_type(from_node->get_data_type(port_index));
-  this->temp_link = new GraphicsLink(color, this->current_link_type);
-  this->temp_link->set_pen_style(Qt::DashLine);
-  this->temp_link->setAcceptedMouseButtons(Qt::NoButton);
-  this->temp_link->setAcceptHoverEvents(false);
-
-  QPointF port_pos = from_node->scenePos() +
-                     from_node->get_geometry().port_rects[port_index].center();
-
-  this->temp_link->set_endpoints(port_pos, port_pos);
-  this->scene()->addItem(this->temp_link);
-
-  Q_EMIT this->connection_started(from_node->get_id(),
-                                  from_node->get_port_id(port_index));
-}
-
-void GraphViewer::cancel_persistent_connection()
-{
-  if (this->temp_link)
-  {
-    clean_delete_graphics_item(this->temp_link);
-    this->temp_link = nullptr;
-  }
-
-  this->source_node = nullptr;
-  this->source_port_index = -1;
-  this->is_persistent_connection_active = false;
 }
 
 void GraphViewer::on_node_reload_request(const std::string &node_id)
@@ -1403,107 +1382,28 @@ void GraphViewer::unpin_nodes()
       p_node->set_is_node_pinned(false);
 }
 
-void GraphViewer::stop_view_animations()
-{
-  this->zoom_glide.stop();
-  this->zoom_goal = 0.;
-  this->fit_glide.stop();
-}
-
-bool GraphViewer::viewportEvent(QEvent *event)
-{
-  // trackpad pinch (macOS), applied directly around the fingers
-  auto *gesture = dynamic_cast<QNativeGestureEvent *>(event);
-  if (!gesture || gesture->gestureType() != Qt::ZoomNativeGesture)
-    return QGraphicsView::viewportEvent(event);
-
-  this->stop_view_animations();
-  const qreal current = this->transform().m11();
-  this->zoom_anchor = gesture->position().toPoint();
-  this->zoom_step(std::clamp(current * (1. + gesture->value()),
-                             std::min(this->min_zoom(), current),
-                             std::max<qreal>(GN_STYLE->viewer.zoom_max, current)));
-  return true;
-}
-
-// A touchpad scroll comes in phases or from a device Qt knows as a touchpad. A
-// mouse wheel has neither, even when it reports pixel deltas (Linux, high
-// resolution wheels), and keeps zooming.
-static bool is_touchpad_scroll(const QWheelEvent *event)
-{
-  if (event->phase() != Qt::NoScrollPhase)
-    return true;
-
-  const QPointingDevice *device = event->pointingDevice();
-  return device && device->type() == QInputDevice::DeviceType::TouchPad;
-}
-
 void GraphViewer::wheelEvent(QWheelEvent *event)
 {
   event->accept();
 
-  // touchpad two-finger scroll pans, pinch zooms (viewportEvent), Cmd + scroll
-  // and a mouse wheel zoom
-  const bool touchpad = is_touchpad_scroll(event) && !event->pixelDelta().isNull();
-  if (touchpad && !(event->modifiers() & Qt::ControlModifier))
-  {
-    this->stop_view_animations();
-    auto *h = this->horizontalScrollBar(), *v = this->verticalScrollBar();
-    h->setValue(h->value() - event->pixelDelta().x());
-    v->setValue(v->value() - event->pixelDelta().y());
-    return;
-  }
-
-  // touchpad momentum (after the fingers lift) would keep zooming
-  const int delta_y = event->angleDelta().y();
-  if (delta_y == 0 || event->phase() == Qt::ScrollMomentum)
-    return;
-
-  this->fit_glide.stop();
-
-  // 1.2x per wheel notch (120), proportionally less for the small steps of a
-  // touchpad; turns that come in during a glide add up on its goal
-  const qreal factor = std::pow(1.2, qreal(delta_y) / 120.);
-  const qreal current = this->transform().m11();
-  const qreal from = this->zoom_goal > 0. ? this->zoom_goal : current;
-
   // a view already outside the range (e.g. after fitting a tiny graph) may
   // only move back towards it
-  const qreal hi = std::max<qreal>(GN_STYLE->viewer.zoom_max, current);
-  const qreal lo = std::min(this->min_zoom(), current);
-  const qreal target = std::clamp(from * factor, lo, hi);
+  const qreal current = this->transform().m11();
+  qreal       target;
+  if (event->angleDelta().y() > 0)
+    target = std::min(current * 1.2, std::max<qreal>(GN_STYLE->viewer.zoom_max, current));
+  else
+    target = std::max(current / 1.2, std::min(this->min_zoom(), current));
 
   if (target == current)
     return;
 
-  this->zoom_anchor = event->position().toPoint();
-  this->zoom_glide.stop();
+  QPointF mouse_scene_pos = this->mapToScene(event->position().toPoint());
+  this->scale(target / current, target / current);
 
-  // a touchpad streams small steps: follow them, a glide per step stutters
-  if (touchpad || !Fade::is_enabled() || GN_STYLE->motion.zoom_glide_ms <= 0)
-  {
-    this->zoom_goal = 0.;
-    this->zoom_step(target);
-    return;
-  }
-
-  this->zoom_goal = target;
-  this->zoom_glide.setStartValue(std::log(current));
-  this->zoom_glide.setEndValue(std::log(target));
-  this->zoom_glide.setDuration(GN_STYLE->motion.zoom_glide_ms);
-  this->zoom_glide.start();
-}
-
-void GraphViewer::zoom_step(qreal new_scale)
-{
-  const qreal current = this->transform().m11();
-  if (new_scale <= 0. || current <= 0.)
-    return;
-
-  // scale, then bring the scene point that was under the anchor back to it
-  const QPointF before = this->mapToScene(this->zoom_anchor);
-  this->scale(new_scale / current, new_scale / current);
-  const QPointF delta = this->mapToScene(this->zoom_anchor) - before;
+  // adjust the view to maintain the zoom centered on the mouse position
+  QPointF new_mouse_scene_pos = this->mapToScene(event->position().toPoint());
+  QPointF delta = new_mouse_scene_pos - mouse_scene_pos;
   this->translate(delta.x(), delta.y());
 }
 
@@ -1521,9 +1421,6 @@ qreal GraphViewer::min_zoom() const
 
 void GraphViewer::zoom_to_content()
 {
-  // a wheel glide still under way would pull the view away from the fit
-  this->stop_view_animations();
-
   QRectF bbox = this->get_bounding_box();
 
   // add a margin
@@ -1531,51 +1428,12 @@ void GraphViewer::zoom_to_content()
   float margin_y = 0.3f * bbox.height();
   bbox.adjust(-margin_x, -margin_y, margin_x, margin_y);
 
-  const QSizeF view = this->viewport()->size();
+  this->fitInView(bbox, Qt::KeepAspectRatio);
 
-  if (!Fade::is_enabled() || GN_STYLE->motion.fit_glide_ms <= 0 || !this->isVisible() ||
-      bbox.isEmpty() || view.width() <= 1. || view.height() <= 1.)
-  {
-    this->fitInView(bbox, Qt::KeepAspectRatio);
-
-    // a graph of one or two nodes would otherwise fill the view
-    const qreal scale = this->transform().m11();
-    if (scale > GN_STYLE->viewer.zoom_max)
-      this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
-    return;
-  }
-
-  // the same end as fitInView (which keeps a 2 px margin), capped at zoom_max
-  const qreal current = this->transform().m11();
-  const qreal fit = std::min((view.width() - 4.) / bbox.width(),
-                             (view.height() - 4.) / bbox.height());
-  const qreal target = std::min<qreal>(GN_STYLE->viewer.zoom_max, fit);
-
-  if (current <= 0. || target <= 0.)
-    return;
-
-  this->fit_start_log_scale = std::log(current);
-  this->fit_end_log_scale = std::log(target);
-  this->fit_start_center = this->mapToScene(this->viewport()->rect().center());
-  this->fit_end_center = bbox.center();
-  this->fit_glide.setStartValue(0.);
-  this->fit_glide.setEndValue(1.);
-  this->fit_glide.setDuration(GN_STYLE->motion.fit_glide_ms);
-  this->fit_glide.start();
-}
-
-void GraphViewer::update_style()
-{
-  this->setBackgroundBrush(QBrush(GN_STYLE->viewer.color_bg));
-
-  for (GraphicsLink *link : this->get_links())
-    link->update_color();
-
-  if (this->scene())
-    this->scene()->update();
-
-  if (this->viewport())
-    this->viewport()->update();
+  // a graph of one or two nodes would otherwise fill the view
+  const qreal scale = this->transform().m11();
+  if (scale > GN_STYLE->viewer.zoom_max)
+    this->scale(GN_STYLE->viewer.zoom_max / scale, GN_STYLE->viewer.zoom_max / scale);
 }
 
 } // namespace gngui
